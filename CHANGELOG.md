@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.7.0] - 2026-12-06
+
+### Removed
+- **DuckDB 方言移出原生通道（不兼容变更）**。`pbatis_core.abi3.so` 从 63 MB 回到 7.4 MB，wheel 从 42 MB 回到 ~5 MB；`duckdb`/`libduckdb-sys`/arrow 60.x 一并删除，CI 不再装 cmake，四个 wheel job 各快约 20–30 分钟。
+- `duckdb:` dsn 仍然能解析，但查询时明确报错并给出替代路径（`src/dialects/removed.rs`），不会静默降级；`dialects()` 里 duckdb 变为 false。
+
+### Migration
+- 需要原生 DuckDB：锁 `pbatis-core==0.6.*`。
+- 或者直接用 `duckdb` Python 包：`conn.sql(sql).fetchall()` + `json.dumps`，实测约比原生通道慢 3×（6 万行 295–313 ms vs 109–132 ms）。
+- `pbatis.core.query_json("duckdb://…")`（pbatis 1.2.4 起）会自动回退到上面这条 Python 路径，上层代码不用改。
+
+### Notes
+- 测试：删掉 `tests/test_duckdb.py`（13 例），新增 `tests/test_removed.py`（3 例，校验报错文案与 `dialects()` 状态），全量 **61 passed**。
+
 ## [0.6.0] - 2026-12-06
 
 ### Added

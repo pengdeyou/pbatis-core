@@ -108,7 +108,7 @@ pub fn for_dsn(dsn: &str) -> Result<&'static dyn Dialect> {
         return Ok(&super::dialects::mysql::MYSQL);
     }
     if lower.starts_with("duckdb:") {
-        return Ok(&super::dialects::duckdb::DUCKDB);
+        return Ok(&super::dialects::removed::DUCKDB);
     }
     Err(crate::error::CoreError(format!(
         "unknown dsn {dsn:?}: expected sqlite:/, postgres:/, clickhouse:/, mysql:/, duckdb:/"

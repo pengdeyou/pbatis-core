@@ -79,7 +79,7 @@ fn dialect_list(py: Python<'_>) -> PyResult<Py<PyList>> {
         ("postgres", true),
         ("clickhouse", true),
         ("mysql", true),
-        ("duckdb", true),
+        ("duckdb", false),
     ];
     PyList::new(py, items).map(|l| l.unbind())
 }

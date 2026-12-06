@@ -70,8 +70,8 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, manylinux: "2_28" }
-          # aarch64 不能用 x86 机器交叉编译：交叉 g++ 7.5 编不了 bundled libduckdb
-          # （std::reference_wrapper 的 const 重载问题），改用原生 arm64 runner。
+          # 原生 arm64 runner：交叉工具链对 C++ 依赖不友好，原生最稳（现在已无 C++ 依赖，
+          # 但保留这个 runner 也无额外成本，且多一盘 manylinux 原生产物更保险）。
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, manylinux: "2_28" }
           # 一个 universal2 wheel 同时覆盖 Intel 与 Apple Silicon
           - { os: macos-latest, target: universal2-apple-darwin, manylinux: auto }
@@ -84,10 +84,6 @@ jobs:
           manylinux: ${{ matrix.manylinux }}
           args: --release --out dist
           sccache: "true"
-          # bundled libduckdb 用 cmake 编译，manylinux 镜像里不一定自带
-          before-script-linux: |
-            (command -v cmake >/dev/null && exit 0) || true
-            (dnf install -y cmake gcc-c++ || yum install -y cmake gcc-c++) >/dev/null 2>&1 || true
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}

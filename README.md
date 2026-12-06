@@ -43,7 +43,7 @@ rows = json.loads(raw)          # [{'id': 1, 'name': '...'}, ...]
 | PostgreSQL | 可用（0.3） | 自序列化（rust-postgres 二进制协议，流式取行） |
 | ClickHouse | 可用（0.4） | 直通 `FORMAT JSONEachRow`（HTTP，不解析） |
 | MySQL | 可用（0.6） | 自序列化（rust-mysql-simple 二进制协议） |
-| DuckDB | 可用（0.5） | 自序列化（duckdb crate，嵌套类型直出） |
+| DuckDB | 0.7.0 起移出原生通道 | 走 `duckdb` Python 包（见下文） |
 
 `core.dialects()` 返回当前编译进来的方言及可用状态；未接入的方言会给出明确报错，不会静默降级。
 
@@ -127,55 +127,25 @@ raw = core.query_json("clickhouse://default:pw@127.0.0.1:8123/default",
 
 同样输出"每行一个对象"时约 **1.3–1.5×**。时间收益不如 SQLite，因为这里的瓶颈是 CH 服务端把结果集序列化成 JSON + HTTP 传输，Python 侧本来就没多少活；真正的差别在内存——同一份 6 万行结果，`clickhouse-connect` 峰值 RSS 61.8 MB，这条通道 23.6 MB（不建 6 万个 tuple、不建中间 list）。
 
-## DuckDB
+## DuckDB 怎么办（0.7.0 起）
+
+不再编进原生通道。理由只有一条：bundled libduckdb 会把 `pbatis_core.abi3.so` 从 7 MB 顶到 **63 MB**，wheel 从 ~5 MB 涨到 42 MB，还让每次跨平台构建多花半小时以上。用 SQLite/PG/MySQL 的人不该替它付这个代价。
+
+直接走 `duckdb` 这个 Python 包：
 
 ```python
-raw = core.query_json("duckdb:///var/data/analytics.db", "select * from read_parquet('s3://…/*.parquet')")
+import duckdb, json
+conn = duckdb.connect("/var/data/analytics.db", read_only=True)
+rows = conn.sql("select * from read_parquet('s3://…/*.parquet')").fetchall()
+cols = [d[0] for d in conn.description]
+raw = json.dumps([dict(zip(cols, r)) for r in rows],
+                 ensure_ascii=False, separators=(",", ":")).encode()
 ```
 
-嵌入式分析库，和 SQLite 同属「进程内 + 自序列化」，但类型系统宽得多：
-
-- **嵌套类型直出**。`LIST` → 数组、`STRUCT` → 对象、`MAP` → 对象（键转字符串）、`ARRAY` → 数组，都不需要 CAST。PG 那边遇到数组是明确报错的，这里不会。
-- **DECIMAL 按 scale 拼字符串**，不经过浮点，`1234567890123.4567` 原样保留。
-- **时间和 UUID**：`DATE` → `2026-12-06`，`TIMESTAMP` 跟单位走（秒/毫秒/微秒/纳秒分别保留对应位数），`UUID` → `8-4-4-4-1`2 文本。
-- **DDL / INSERT 走 `execute_batch`**，返回 `[]`。这里有个坑：`duckdb` crate 的 `column_names()` 对未执行的语句会 panic，所以列名必须在 `query()` 之后从 `Rows::as_ref()` 里取。
-- 只支持位置参数（`?`）；只读用 `AccessMode::ReadOnly` 打开文件。
-
-6 万行 × 4 列，7 次取最小：
-
-| 路径 | 耗时 | 输出 |
-| --- | --- | --- |
-| duckdb `fetchall()` + `json.dumps` | 295–313 ms | 2.1 MB |
-| duckdb dict + `json.dumps` | 436–490 ms | 3.6 MB |
-| **`core.query_json()`** | **173–179 ms** | 3.6 MB |
-| **`core.Pool.query_json()`** | **109–132 ms** | **3.3–4.5× vs dict** |
-
-体积提醒：bundled DuckDB 会把 `libduckdb` 静态链进来，`pbatis_core.abi3.so` 从 ~4 MB 涨到 **60 MB**，wheel 尺寸随之变大。如果这个代价不能接受，可以把 DuckDB 拆成独立的 `pbatis-core-duckdb` 包单独发布——能力一样，只是装的时候要额外一步。
-
-## MySQL
-
-```python
-raw = core.query_json("mysql://user:pass@127.0.0.1:3306/app", "select id, name from user limit 100")
-```
-
-纯 Rust 协议实现（`mysql` crate，不带 C 依赖），二进制协议逐行取值：
-
-- **DECIMAL / JSON 列**：协议里都是字节串。DECIMAL 校验成合法十进制后按 JSON 数字写出（`0.30` 不会变成 `0.3` 的浮点误差，也不会丢 scale）；JSON 列原样透传。
-- **无符号整数**：超出 `i64` 的（如 `18446744073709551615`）按十进制文本写出，不丢精度。
-- **BIT(1..64)** 按大端整数输出；`DATE` → `2026-12-06`，`DATETIME/TIMESTAMP` 带微秒时输出 `2026-12-06 08:30:00.123456`；非 UTF-8 的 `BLOB` 走 base64。
-- 只支持位置参数 `?`（MySQL 协议本身没有命名参数），传字典会在 prepare 前报错。
-- 只读连接用 `SET SESSION TRANSACTION READ ONLY`（MySQL 5.6+；老 MariaDB 不支持时忽略，语义上仍是只读查询）。
-- dsn 归一：`mysql+pymysql://`、`mariadb://` 都会落到这个方言。
-
-6 万行 × 4 列（`int/varchar/double/tinyint`），7 次取最小：
-
-| 路径 | 耗时 | 输出 |
-| --- | --- | --- |
-| PyMySQL 新建连接 + tuple + `json.dumps` | 1204 ms | 4.3 MB |
-| PyMySQL 复用连接 + tuple + `json.dumps` | 1290 ms | 4.3 MB |
-| PyMySQL 复用连接 + DictCursor + `json.dumps` | 1901 ms | 4.3 MB |
-| **`core.query_json()`** | **444 ms** | 3.8 MB |
-| **`core.Pool.query_json()`** | **290 ms** | **4.4× vs tuple / 6.6× vs dict** |
+- **慢一点**：6 万行 × 4 列实测 295–313 ms（原生通道是 109–132 ms），约 3×。数据量不大、或不是接口热路径时无所谓。
+- **既快又小的做法**：`conn.sql(sql).fetch_arrow_table()` 直接拿 Arrow，交给 pyarrow / polars 继续算，别绕回 JSON。
+- **兼容路径**：`pbatis.core.query_json` 碰到 `duckdb://` 会自动回退到上面这条 Python 路径（pbatis 1.2.4），上层代码不用改，代价是这条 dsn 不再享受池化和零对象构造。
+- **真要原生速度**：锁 `pbatis-core==0.6.*`，那版还带 DuckDB 方言。
 
 ## API
 
@@ -211,7 +181,8 @@ python -m pytest tests -q
 - 0.3 PostgreSQL（M1.5）
 - 0.4 ClickHouse 直通（HTTP + `FORMAT JSONEachRow`）
 - 0.5 DuckDB（嵌套类型 + 分析库）
-- 0.6 MySQL（自序列化 + dsn 归一）← 当前
+- 0.6 MySQL（自序列化 + dsn 归一）
+- 0.7 DuckDB 移出原生通道（.so 63 MB → 7.4 MB，wheel 42 MB → 5 MB）← 当前
 
 ## License
 
