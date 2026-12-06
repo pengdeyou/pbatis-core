@@ -50,12 +50,17 @@ jobs:
     name: wheel ${{ matrix.target }}
     needs: test
     runs-on: ${{ matrix.os }}
+    env:
+      # maturin 默认按 10.12 编译 x86_64，libduckdb 需要 10.13+
+      MACOSX_DEPLOYMENT_TARGET: "10.13"
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, manylinux: "2_28" }
-          - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu, manylinux: "2_28" }
+          # aarch64 不能用 x86 机器交叉编译：交叉 g++ 7.5 编不了 bundled libduckdb
+          # （std::reference_wrapper 的 const 重载问题），改用原生 arm64 runner。
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, manylinux: "2_28" }
           # 一个 universal2 wheel 同时覆盖 Intel 与 Apple Silicon
           - { os: macos-latest, target: universal2-apple-darwin, manylinux: auto }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, manylinux: auto }
