@@ -41,7 +41,7 @@ rows = json.loads(raw)          # [{'id': 1, 'name': '...'}, ...]
 | --- | --- | --- |
 | SQLite | 可用 | 自序列化（rusqlite bundled） |
 | PostgreSQL | 可用（0.3） | 自序列化（rust-postgres 二进制协议，流式取行） |
-| ClickHouse | 计划 M2 | 直通 `FORMAT JSONEachRow` |
+| ClickHouse | 可用（0.4） | 直通 `FORMAT JSONEachRow`（HTTP，不解析） |
 | MySQL | 计划 M3 | 自序列化 |
 | DuckDB | 计划 M4 | 直通 `COPY ... TO STDOUT` |
 
@@ -100,6 +100,33 @@ pool = core.Pool("postgres://user:pw@127.0.0.1:5432/app", max_size=4)
 
 PostgreSQL 的收益远小于 SQLite（SQLite 是 6×），原因是网络往返和结果集传输占了绝大部分时间，而 psycopg3 本身已是 C 实现、`fetchall` 返回的是 tuple 而非 dict。这里的收益主要来自省掉「tuple 列表 + `json.dumps` 两趟内存」；大结果集上内存峰值也更低（不攒 `Vec<Row>`，边读边写）。
 
+## ClickHouse
+
+```python
+raw = core.query_json("clickhouse://default:pw@127.0.0.1:8123/default",
+                      "select id, name from t where id = {id:UInt64}", {"id": 10})
+```
+
+这是一条**直通**通道：SQL 里没有 `FORMAT` 就自动补 `FORMAT JSONEachRow`，响应体原样转发——不解析、不建行对象，`fmt=json` 时只在外面加一层 `[` `]` 和逗号。
+
+- **参数是服务端参数**。ClickHouse 只认 `{name:Type}` 形式，所以传字典；传位置参数会直接报错并给出示例。值走 URL 的 `param_name`，不拼 SQL。
+- **只读**用 `readonly=1` 设置（CH 的只读档），写语句由服务端拒绝；要写就显式 `readonly=False`。
+- **不做类型表**。数组、元组、Map、Nullable、Decimal、DateTime 全部由服务端自己序列化——这正是直通的好处，不需要像 SQLite/PG 那样为每种类型写解码。
+- **NULL 保留为 `null`**（CH 24.8 的 `JSONEachRow` 默认行为），和其它方言一致。
+- **DDL / INSERT 不补 `FORMAT`**：它们自带输入格式，硬加会报错；这类语句返回 `[]`、`rows=0`。
+- **自己写了 `FORMAT` 就原样返回**，不再包装成数组（例如 `FORMAT JSONCompactEachRow`）。
+- 时间输出用 CH 的格式（`2026-12-06 08:30:00`，不带 `T`/`Z`），与 PG 的 RFC 3339 不同；要统一可在 SQL 里 `formatDateTime(ts, '%Y-%m-%dT%H:%i:%SZ')`。
+
+6 万行 × 4 列（`UInt64/String/Float64/String`），7 次取最小：
+
+| 路径 | 耗时 | 输出 |
+| --- | --- | --- |
+| clickhouse-connect（tuple）+ `json.dumps` | 275–300 ms | 2.2 MB |
+| clickhouse-connect（dict）+ `json.dumps` | 340–430 ms | 3.8 MB |
+| **`core.Pool.query_json()`（对象形状）** | **260–281 ms** | 3.7 MB |
+
+同样输出"每行一个对象"时约 **1.3–1.5×**。时间收益不如 SQLite，因为这里的瓶颈是 CH 服务端把结果集序列化成 JSON + HTTP 传输，Python 侧本来就没多少活；真正的差别在内存——同一份 6 万行结果，`clickhouse-connect` 峰值 RSS 61.8 MB，这条通道 23.6 MB（不建 6 万个 tuple、不建中间 list）。
+
 ## API
 
 ```python
@@ -131,9 +158,9 @@ python -m pytest tests -q
 
 - 0.1 SQLite 自序列化 + 语义对齐测试
 - 0.2 连接池（只读、fork 安全、等连接不持 GIL）
-- 0.3 PostgreSQL（M1.5）← 当前
-- 0.4 ClickHouse / DuckDB 直通
-- 0.5 MySQL
+- 0.3 PostgreSQL（M1.5）
+- 0.4 ClickHouse 直通（HTTP + `FORMAT JSONEachRow`）← 当前
+- 0.5 DuckDB / MySQL
 
 ## License
 

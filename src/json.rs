@@ -83,6 +83,13 @@ pub fn push_text(buf: &mut Vec<u8>, s: &str) {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// 取 base64 文本（不带引号），给 HTTP Basic 认证这类地方用。
+pub fn b64(data: &[u8]) -> String {
+    let mut buf = Vec::with_capacity(data.len() * 4 / 3 + 4);
+    push_b64(&mut buf, data);
+    buf[1..buf.len() - 1].to_vec().into_iter().map(|b| b as char).collect()
+}
+
 /// 写一个 base64 字符串（RFC 4648，带 `=` 填充），不额外引依赖。
 pub fn push_b64(buf: &mut Vec<u8>, data: &[u8]) {
     buf.push(b'"');

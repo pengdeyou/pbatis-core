@@ -48,10 +48,6 @@ impl Stub {
     }
 }
 
-pub static CLICKHOUSE: Stub = Stub {
-    name: "clickhouse",
-    hint: "planned in M2, will pass FORMAT JSONEachRow through without parsing",
-};
 pub static MYSQL: Stub = Stub {
     name: "mysql",
     hint: "planned in M3",

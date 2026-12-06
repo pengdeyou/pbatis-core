@@ -123,7 +123,7 @@ def test_unsupported_dialect_is_explicit():
 def test_dialects_list():
     items = dict(core.dialects())
     assert items["sqlite"] is True
-    assert items["clickhouse"] is False
+    assert items["clickhouse"] is True
 
 
 def test_protocol_and_version():

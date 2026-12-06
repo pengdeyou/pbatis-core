@@ -75,7 +75,7 @@ fn dialect_list(py: Python<'_>) -> PyResult<Py<PyList>> {
     let items = vec![
         ("sqlite", true),
         ("postgres", true),
-        ("clickhouse", false),
+        ("clickhouse", true),
         ("mysql", false),
         ("duckdb", false),
     ];

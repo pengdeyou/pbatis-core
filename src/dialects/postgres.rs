@@ -79,9 +79,6 @@ impl Conn for PgConn {
             }
         };
         let stmt = self.client.prepare(sql).map_err(pg_err)?;
-        let refs: Vec<&(dyn ToSql + Sync)> =
-            params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-
         let columns = stmt.columns();
         let names: Vec<String> = columns.iter().map(|c| c.name().to_string()).collect();
         let types: Vec<Type> = columns.iter().map(|c| c.type_().clone()).collect();

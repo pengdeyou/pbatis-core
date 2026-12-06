@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.0] - 2026-12-06
+
+### Added
+- ClickHouse 直通方言（`clickhouse://user:pass@host:8123/db`）：HTTP 接口 + 服务端
+  `FORMAT JSONEachRow`，响应体原样转发，不解析、不建行对象。
+- 服务端参数 `{name:Type}` + URL `param_<name>`；位置参数明确报错并给示例。
+- `readonly=1` 设置实现只读；DDL/INSERT 不追加 `FORMAT`（各自有输入格式），返回 `[]`。
+- 用户自带 `FORMAT` 时原样返回，不再包装成数组。
+- 默认 `output_format_json_quote_64bit_integers=0`、`quote_decimals=0`，与其它方言输出对齐。
+- `tests/test_clickhouse.py`：11 例（`PBCORE_CH_DSN`，连不上自动 skip）。
+
+### Measured
+- 6 万行 × 4 列：clickhouse-connect dict + json.dumps 340–430 ms；
+  `Pool.query_json` 260–281 ms（1.3–1.5×）；峰值 RSS 61.8 MB → 23.6 MB。
+
 ## [0.3.0] - 2026-12-06
 
 ### Added
