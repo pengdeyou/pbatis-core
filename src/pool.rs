@@ -14,7 +14,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
 use crate::bind::Bind;
-use crate::dialect::{for_dsn, Conn, Dialect, Fmt, QueryOut};
+use crate::dialect::{for_dsn, normalize_dsn, Conn, Dialect, Fmt, QueryOut};
 use crate::error::{CoreError, Result};
 
 struct Slot {
@@ -283,6 +283,7 @@ impl Pool {
                 "acquire_timeout must be > 0",
             ));
         }
+        let dsn = &normalize_dsn(dsn);
         if dsn.contains(":memory:") {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "`:memory:` 每个连接都是独立数据库，不能池化；请用 pbatis_core.query_json",

@@ -38,8 +38,9 @@ fn query_json(
 ) -> PyResult<Py<PyBytes>> {
     let bind = bind::from_py(params).map_err(to_py)?;
     let fmt = Fmt::parse(fmt).map_err(to_py)?;
-    let dial = dialect::for_dsn(dsn).map_err(to_py)?;
-    let dsn_owned = dsn.to_string();
+    let dsn = dialect::normalize_dsn(dsn);
+    let dial = dialect::for_dsn(&dsn).map_err(to_py)?;
+    let dsn_owned = dsn.clone();
     let sql_owned = sql.to_string();
     let out = py
         .allow_threads(move || dial.query_json(&dsn_owned, &sql_owned, bind, fmt, readonly))
@@ -58,8 +59,9 @@ fn query_count(
     readonly: bool,
 ) -> PyResult<usize> {
     let bind = bind::from_py(params).map_err(to_py)?;
-    let dial = dialect::for_dsn(dsn).map_err(to_py)?;
-    let dsn_owned = dsn.to_string();
+    let dsn = dialect::normalize_dsn(dsn);
+    let dial = dialect::for_dsn(&dsn).map_err(to_py)?;
+    let dsn_owned = dsn.clone();
     let sql_owned = sql.to_string();
     py.allow_threads(move || {
         dial.query_json(&dsn_owned, &sql_owned, bind, Fmt::Json, readonly)
@@ -77,7 +79,7 @@ fn dialect_list(py: Python<'_>) -> PyResult<Py<PyList>> {
         ("postgres", true),
         ("clickhouse", true),
         ("mysql", false),
-        ("duckdb", false),
+        ("duckdb", true),
     ];
     PyList::new(py, items).map(|l| l.unbind())
 }

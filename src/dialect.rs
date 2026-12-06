@@ -67,9 +67,34 @@ pub trait Dialect: Send + Sync {
         -> Result<QueryOut>;
 }
 
+/// 把 pbatis / SQLAlchemy 风格的 URL 收成 core 认的形式：
+///
+/// * 去掉驱动后缀：`postgresql+psycopg://` → `postgresql://`，`sqlite+pysqlite://` → `sqlite://`
+/// * 别名归一：`postgresql` → `postgres`，`mariadb` → `mysql`
+///
+/// 其余（用户名、密码、主机、库名、参数）原样保留，不做任何解析。
+pub fn normalize_dsn(dsn: &str) -> String {
+    let trimmed = dsn.trim();
+    let Some(colon) = trimmed.find(':') else {
+        return trimmed.to_string();
+    };
+    let scheme = &trimmed[..colon];
+    if scheme.is_empty() || scheme.contains('/') {
+        return trimmed.to_string();
+    }
+    let base = scheme.split('+').next().unwrap_or(scheme);
+    let base = match base.to_ascii_lowercase().as_str() {
+        "postgresql" => "postgres",
+        "mariadb" => "mysql",
+        _ => base,
+    };
+    let rest = &trimmed[colon + 1..];
+    format!("{base}:{rest}")
+}
+
 /// 按 dsn 前缀选择方言。未编译进来的方言给出明确报错。
 pub fn for_dsn(dsn: &str) -> Result<&'static dyn Dialect> {
-    let lower = dsn.to_ascii_lowercase();
+    let lower = normalize_dsn(dsn).to_ascii_lowercase();
     if lower.starts_with("sqlite:") || lower.starts_with("file:") || !lower.contains("://") {
         return Ok(&super::dialects::sqlite::SQLITE);
     }
@@ -83,7 +108,7 @@ pub fn for_dsn(dsn: &str) -> Result<&'static dyn Dialect> {
         return Ok(&super::dialects::unsupported::MYSQL);
     }
     if lower.starts_with("duckdb:") {
-        return Ok(&super::dialects::unsupported::DUCKDB);
+        return Ok(&super::dialects::duckdb::DUCKDB);
     }
     Err(crate::error::CoreError(format!(
         "unknown dsn {dsn:?}: expected sqlite:/, postgres:/, clickhouse:/, mysql:/, duckdb:/"

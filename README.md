@@ -43,7 +43,7 @@ rows = json.loads(raw)          # [{'id': 1, 'name': '...'}, ...]
 | PostgreSQL | 可用（0.3） | 自序列化（rust-postgres 二进制协议，流式取行） |
 | ClickHouse | 可用（0.4） | 直通 `FORMAT JSONEachRow`（HTTP，不解析） |
 | MySQL | 计划 M3 | 自序列化 |
-| DuckDB | 计划 M4 | 直通 `COPY ... TO STDOUT` |
+| DuckDB | 可用（0.5） | 自序列化（duckdb crate，嵌套类型直出） |
 
 `core.dialects()` 返回当前编译进来的方言及可用状态；未接入的方言会给出明确报错，不会静默降级。
 
@@ -127,6 +127,31 @@ raw = core.query_json("clickhouse://default:pw@127.0.0.1:8123/default",
 
 同样输出"每行一个对象"时约 **1.3–1.5×**。时间收益不如 SQLite，因为这里的瓶颈是 CH 服务端把结果集序列化成 JSON + HTTP 传输，Python 侧本来就没多少活；真正的差别在内存——同一份 6 万行结果，`clickhouse-connect` 峰值 RSS 61.8 MB，这条通道 23.6 MB（不建 6 万个 tuple、不建中间 list）。
 
+## DuckDB
+
+```python
+raw = core.query_json("duckdb:///var/data/analytics.db", "select * from read_parquet('s3://…/*.parquet')")
+```
+
+嵌入式分析库，和 SQLite 同属「进程内 + 自序列化」，但类型系统宽得多：
+
+- **嵌套类型直出**。`LIST` → 数组、`STRUCT` → 对象、`MAP` → 对象（键转字符串）、`ARRAY` → 数组，都不需要 CAST。PG 那边遇到数组是明确报错的，这里不会。
+- **DECIMAL 按 scale 拼字符串**，不经过浮点，`1234567890123.4567` 原样保留。
+- **时间和 UUID**：`DATE` → `2026-12-06`，`TIMESTAMP` 跟单位走（秒/毫秒/微秒/纳秒分别保留对应位数），`UUID` → `8-4-4-4-1`2 文本。
+- **DDL / INSERT 走 `execute_batch`**，返回 `[]`。这里有个坑：`duckdb` crate 的 `column_names()` 对未执行的语句会 panic，所以列名必须在 `query()` 之后从 `Rows::as_ref()` 里取。
+- 只支持位置参数（`?`）；只读用 `AccessMode::ReadOnly` 打开文件。
+
+6 万行 × 4 列，7 次取最小：
+
+| 路径 | 耗时 | 输出 |
+| --- | --- | --- |
+| duckdb `fetchall()` + `json.dumps` | 295–313 ms | 2.1 MB |
+| duckdb dict + `json.dumps` | 436–490 ms | 3.6 MB |
+| **`core.query_json()`** | **173–179 ms** | 3.6 MB |
+| **`core.Pool.query_json()`** | **109–132 ms** | **3.3–4.5× vs dict** |
+
+体积提醒：bundled DuckDB 会把 `libduckdb` 静态链进来，`pbatis_core.abi3.so` 从 ~4 MB 涨到 **60 MB**，wheel 尺寸随之变大。如果这个代价不能接受，可以把 DuckDB 拆成独立的 `pbatis-core-duckdb` 包单独发布——能力一样，只是装的时候要额外一步。
+
 ## API
 
 ```python
@@ -159,8 +184,9 @@ python -m pytest tests -q
 - 0.1 SQLite 自序列化 + 语义对齐测试
 - 0.2 连接池（只读、fork 安全、等连接不持 GIL）
 - 0.3 PostgreSQL（M1.5）
-- 0.4 ClickHouse 直通（HTTP + `FORMAT JSONEachRow`）← 当前
-- 0.5 DuckDB / MySQL
+- 0.4 ClickHouse 直通（HTTP + `FORMAT JSONEachRow`）
+- 0.5 DuckDB（嵌套类型 + 分析库）← 当前
+- 0.6 MySQL
 
 ## License
 

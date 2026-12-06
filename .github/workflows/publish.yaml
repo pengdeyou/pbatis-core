@@ -67,6 +67,10 @@ jobs:
           manylinux: ${{ matrix.manylinux }}
           args: --release --out dist
           sccache: "true"
+          # bundled libduckdb 用 cmake 编译，manylinux 镜像里不一定自带
+          before-script-linux: |
+            (command -v cmake >/dev/null && exit 0) || true
+            (dnf install -y cmake gcc-c++ || yum install -y cmake gcc-c++) >/dev/null 2>&1 || true
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}

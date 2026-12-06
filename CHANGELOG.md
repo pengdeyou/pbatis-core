@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.5.0] - 2026-12-06
+
+### Added
+- DuckDB 方言（`duckdb:///abs/x.db`）：duckdb crate（bundled），逐行取值直接写 JSON。
+- 嵌套类型直出：`LIST` / `ARRAY` → 数组，`STRUCT` / `MAP` → 对象，无需 CAST。
+- DECIMAL 按 scale 精确拼接（不经过浮点）；DATE / TIME / TIMESTAMP（秒~纳秒）/ UUID / INTERVAL / GEOMETRY 都有对应输出。
+- 只读用 `AccessMode::ReadOnly`；DDL/INSERT 走 `execute_batch`，返回 `[]`。
+- dsn 归一：`postgresql+psycopg://` → `postgres://`、`sqlite+pysqlite://` → `sqlite://`、`mariadb` → `mysql`，pbatis 的 `engine.url` 可以原样传。
+- `tests/test_duckdb.py`：13 例；`tests/test_dsn.py`：7 例。
+
+### Notes
+- bundled libduckdb 让 `pbatis_core.abi3.so` 从 ~4 MB 涨到 60 MB，wheel 明显变大。
+- duckdb crate 的 `column_names()` 对未执行语句会 panic，列名改为 `query()` 之后从 `Rows::as_ref()` 取。
+
+### Measured
+- 6 万行 × 4 列：duckdb dict + json.dumps 436–490 ms；`Pool.query_json` 109–132 ms（3.3–4.5×）。
+
 ## [0.4.0] - 2026-12-06
 
 ### Added

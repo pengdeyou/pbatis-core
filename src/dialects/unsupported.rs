@@ -52,7 +52,3 @@ pub static MYSQL: Stub = Stub {
     name: "mysql",
     hint: "planned in M3",
 };
-pub static DUCKDB: Stub = Stub {
-    name: "duckdb",
-    hint: "planned with the arrow passthrough work",
-};
