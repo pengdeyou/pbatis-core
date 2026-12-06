@@ -48,10 +48,6 @@ impl Stub {
     }
 }
 
-pub static POSTGRES: Stub = Stub {
-    name: "postgres",
-    hint: "planned in M1.5, will use the rust-postgres binary protocol",
-};
 pub static CLICKHOUSE: Stub = Stub {
     name: "clickhouse",
     hint: "planned in M2, will pass FORMAT JSONEachRow through without parsing",

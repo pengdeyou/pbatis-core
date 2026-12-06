@@ -74,7 +74,7 @@ pub fn for_dsn(dsn: &str) -> Result<&'static dyn Dialect> {
         return Ok(&super::dialects::sqlite::SQLITE);
     }
     if lower.starts_with("postgres:") || lower.starts_with("postgresql:") {
-        return Ok(&super::dialects::unsupported::POSTGRES);
+        return Ok(&super::dialects::postgres::POSTGRES);
     }
     if lower.starts_with("clickhouse:") {
         return Ok(&super::dialects::unsupported::CLICKHOUSE);

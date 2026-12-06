@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.0] - 2026-12-06
+
+### Added
+- PostgreSQL 方言（`postgres://`）：rust-postgres 二进制协议，逐行取值直接写 JSON。
+- 只读靠服务端：`options=-c default_transaction_read_only=on`，写语句被数据库拒绝。
+- 类型覆盖 int2/int4/int8、float4/float8、text/varchar/bpchar/name、json/jsonb、
+  bool、bytea（base64）、date/time/timetz/timestamp/timestamptz（RFC 3339）、
+  numeric（base-10000 自解码，保精度）、uuid（8-4-4-4-12）。
+- 位置参数 `$1…`；传命名参数在 `prepare` 前报错。
+- 不支持的类型（数组等）报错并提示 `CAST`。
+- `query_raw` 流式取行，不再把结果集 materialize 成 `Vec<Row>`。
+- `tests/test_postgres.py`：9 例，靠 `PBCORE_PG_DSN` 指定库，连不上自动 skip。
+
+### Changed
+- PostgreSQL 从 `dialects/unsupported.rs` 的 stub 移到 `dialects/postgres.rs`。
+- `pg_err` 展开 `as_db_error()` 的 message/code/detail/hint，不再是笼统的 db error。
+
+### Measured
+- 6 万行 × 4 列，8 次取最小：psycopg3 复用连接 + fetchall + json.dumps 333–347 ms；
+  `Pool.query_json` 203–232 ms（1.4–1.6×）；`query_json` 每次开连接 247–299 ms。
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

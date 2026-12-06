@@ -1,17 +1,27 @@
-//! SQL 参数：Python 值 → 中性绑定表示，各方言自己转成驱动的参数类型。
-
-use rusqlite::types::Value;
+//! SQL 参数：Python 值 → 中性的绑定表示，各方言自己转成驱动的参数类型。
 
 use crate::error::{CoreError, Result};
 
+/// 与驱动无关的参数值。
+///
+/// SQLite 侧把它转成 `rusqlite` 的绑定值，PostgreSQL 侧按语句推断出的参数类型
+/// 编码成二进制参数。
+#[derive(Debug, Clone)]
+pub enum Val {
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
 pub enum Bind {
     None,
-    Positional(Vec<Value>),
-    Named(Vec<(String, Value)>),
+    Positional(Vec<Val>),
+    Named(Vec<(String, Val)>),
 }
 
 impl Bind {
-    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         matches!(self, Bind::None)
     }
@@ -53,26 +63,43 @@ pub fn from_py(params: Option<&pyo3::Bound<'_, pyo3::PyAny>>) -> Result<Bind> {
     Err(CoreError("params must be list, tuple or dict".into()))
 }
 
-pub fn value_from_py(v: &pyo3::Bound<'_, pyo3::PyAny>) -> Result<Value> {
+pub fn value_from_py(v: &pyo3::Bound<'_, pyo3::PyAny>) -> Result<Val> {
     use pyo3::prelude::*;
 
     if v.is_none() {
-        return Ok(Value::Null);
+        return Ok(Val::Null);
+    }
+    // bool 必须早于 int 判断：Python 里 bool 是 int 的子类
+    if let Ok(b) = v.downcast::<pyo3::types::PyBool>() {
+        return Ok(Val::Int(if b.is_true() { 1 } else { 0 }));
     }
     if let Ok(i) = v.extract::<i64>() {
-        return Ok(Value::Integer(i));
+        return Ok(Val::Int(i));
     }
     if let Ok(f) = v.extract::<f64>() {
-        return Ok(Value::Real(f));
+        return Ok(Val::Float(f));
     }
     if let Ok(s) = v.extract::<String>() {
-        return Ok(Value::Text(s));
+        return Ok(Val::Text(s));
     }
     if let Ok(b) = v.extract::<Vec<u8>>() {
-        return Ok(Value::Blob(b));
+        return Ok(Val::Bytes(b));
     }
     Err(CoreError(format!(
         "unsupported param type: {}",
         v.get_type().name().map(|n| n.to_string()).unwrap_or_default()
     )))
+}
+
+impl rusqlite::ToSql for Val {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        use rusqlite::types::{ToSqlOutput, ValueRef};
+        Ok(match self {
+            Val::Null => ToSqlOutput::Borrowed(ValueRef::Null),
+            Val::Int(i) => ToSqlOutput::Borrowed(ValueRef::Integer(*i)),
+            Val::Float(f) => ToSqlOutput::Borrowed(ValueRef::Real(*f)),
+            Val::Text(s) => ToSqlOutput::Borrowed(ValueRef::Text(s.as_bytes())),
+            Val::Bytes(b) => ToSqlOutput::Borrowed(ValueRef::Blob(b)),
+        })
+    }
 }

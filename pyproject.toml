@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pbatis-core"
-version = "0.2.0"
+version = "0.3.0"
 description = "pbatis 的原生快通道：查询结果直出 JSON bytes，不构造 Python 对象"
 requires-python = ">=3.9"
 license = { text = "MIT" }

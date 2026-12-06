@@ -53,6 +53,8 @@ pub fn push_cell(buf: &mut Vec<u8>, cell: Cell<'_>, ib: &mut itoa::Buffer, fb: &
         Cell::Text(s) => push_text(buf, s),
         // bytes 不能被 JSON 直接表达，统一编码成 base64 字符串。
         Cell::Bytes(b) => push_b64(buf, b),
+        // 十进制已经是合法 JSON 数字，原样写
+        Cell::Num(s) => buf.extend_from_slice(s.as_bytes()),
     }
 }
 

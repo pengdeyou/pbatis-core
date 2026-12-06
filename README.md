@@ -40,7 +40,7 @@ rows = json.loads(raw)          # [{'id': 1, 'name': '...'}, ...]
 | 方言 | 状态 | 通道 |
 | --- | --- | --- |
 | SQLite | 可用 | 自序列化（rusqlite bundled） |
-| PostgreSQL | 计划 M1.5 | 自序列化（rust-postgres 二进制协议） |
+| PostgreSQL | 可用（0.3） | 自序列化（rust-postgres 二进制协议，流式取行） |
 | ClickHouse | 计划 M2 | 直通 `FORMAT JSONEachRow` |
 | MySQL | 计划 M3 | 自序列化 |
 | DuckDB | 计划 M4 | 直通 `COPY ... TO STDOUT` |
@@ -74,10 +74,36 @@ pool.close()
 
 另外：`:memory:` 会被拒绝（每条连接是独立数据库，池化会串味）；`max_lifetime` / `idle_timeout` 到期主动重建，避免被服务端的 `wait_timeout` 先断掉。
 
+## PostgreSQL
+
+```python
+raw = core.query_json("postgres://user:pw@127.0.0.1:5432/app", "select id, name from t where id > $1", [10])
+pool = core.Pool("postgres://user:pw@127.0.0.1:5432/app", max_size=4)
+```
+
+和 SQLite 的差别：
+
+- **只读靠服务端**。连接带 `options=-c default_transaction_read_only=on`，写语句由 PostgreSQL 拒绝，不是本地拦截。
+- **只有位置参数**（`$1, $2 …`）。传字典会在 `prepare` 之前直接报错，不会悄悄忽略。
+- **numeric / uuid 自解码**。`postgres-types` 没有可用的 bigdecimal 特性、uuid 只认 0.8，所以按二进制格式自己解：numeric 走 `ndigits/weight/sign/dscale` 的 base-10000 十进制串（保精度，不经过 f64），uuid 输出 `8-4-4-4-12`。
+- **不支持的类型明确报错**并提示 `CAST`，例如数组列：`select tags::text from t`。
+- **流式取行**：`query_raw` 边取边写 JSON，不把结果集先攒成 `Vec<Row>`。
+
+6 万行 × 4 列（`int/text/float8/text`），8 次取最小：
+
+| 路径 | 耗时 |
+| --- | --- |
+| psycopg3 复用连接 + `fetchall()` + `json.dumps` | 333–347 ms |
+| psycopg3 每次新建连接 | 399 ms |
+| **`core.query_json()`（每次开连接）** | **247–299 ms**（1.1–1.4×） |
+| **`core.Pool.query_json()`** | **203–232 ms**（1.4–1.6×） |
+
+PostgreSQL 的收益远小于 SQLite（SQLite 是 6×），原因是网络往返和结果集传输占了绝大部分时间，而 psycopg3 本身已是 C 实现、`fetchall` 返回的是 tuple 而非 dict。这里的收益主要来自省掉「tuple 列表 + `json.dumps` 两趟内存」；大结果集上内存峰值也更低（不攒 `Vec<Row>`，边读边写）。
+
 ## API
 
 ```python
-query_json(dsn, sql, params=None, *, fmt="json", readonly=True) -> bytes
+query_json(dsn, sql, params=None, *, fmt="json", readonly=True) -> bytes   # dsn: sqlite:// postgres://
 query_count(dsn, sql, params=None, *, readonly=True) -> int
 dialects() -> list[tuple[str, bool]]
 
@@ -90,7 +116,7 @@ pool.close()
 pool.reset_after_fork()
 ```
 
-`params` 可以是序列（位置参数）或字典（命名参数）；`fmt` 取 `"json"` 或 `"ndjson"`（每行一个对象，便于流式落盘）。
+`params` 可以是序列（位置参数）或字典（命名参数，仅 SQLite）；`fmt` 取 `"json"` 或 `"ndjson"`（每行一个对象，便于流式落盘）。
 
 ## 开发
 
@@ -104,8 +130,8 @@ python -m pytest tests -q
 ## 路线图
 
 - 0.1 SQLite 自序列化 + 语义对齐测试
-- 0.2 连接池（只读、fork 安全、等连接不持 GIL）← 当前
-- 0.3 PostgreSQL（M1.5）
+- 0.2 连接池（只读、fork 安全、等连接不持 GIL）
+- 0.3 PostgreSQL（M1.5）← 当前
 - 0.4 ClickHouse / DuckDB 直通
 - 0.5 MySQL
 

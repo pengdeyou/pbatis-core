@@ -74,7 +74,7 @@ fn query_count(
 fn dialect_list(py: Python<'_>) -> PyResult<Py<PyList>> {
     let items = vec![
         ("sqlite", true),
-        ("postgres", false),
+        ("postgres", true),
         ("clickhouse", false),
         ("mysql", false),
         ("duckdb", false),

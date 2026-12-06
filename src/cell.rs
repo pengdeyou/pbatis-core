@@ -10,5 +10,7 @@ pub enum Cell<'a> {
     Float(f64),
     Text(&'a str),
     Bytes(&'a [u8]),
+    /// 已经是合法 JSON 数字文本（numeric / decimal），原样写、不加引号
+    Num(&'a str),
 }
 
