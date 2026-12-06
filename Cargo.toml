@@ -1,0 +1,21 @@
+[package]
+name = "pbatis-core"
+version = "0.1.0"
+edition = "2021"
+description = "Native fast channel for pbatis: query results straight to JSON bytes"
+license = "MIT"
+
+[lib]
+name = "pbatis_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+itoa = "1"
+ryu = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"

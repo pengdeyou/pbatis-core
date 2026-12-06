@@ -1,0 +1,17 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "pbatis-core"
+version = "0.1.0"
+description = "pbatis 的原生快通道：查询结果直出 JSON bytes，不构造 Python 对象"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+
+[project.optional-dependencies]
+# 驱动能力按需开启；sqlite 默认编译进 wheel
+sqlite = []
+
+[tool.maturin]
+features = ["pyo3/extension-module"]

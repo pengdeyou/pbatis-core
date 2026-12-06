@@ -1,0 +1,93 @@
+//! pbatis 的原生快通道，按方言分发。
+//!
+//! 契约：
+//!
+//! * SQL 由上层编译好传下来，这里不做编译；
+//! * 结果直接写成 JSON bytes，尽量不构造 Python 对象；
+//! * 每个数据库一个方言（`dialects/`），上层只认 dsn；
+//! * 语义以 Python 路径为 reference。
+
+mod bind;
+mod cell;
+mod dialect;
+mod dialects;
+mod error;
+mod json;
+
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyList};
+
+use dialect::Fmt;
+use error::CoreError;
+
+fn to_py(e: CoreError) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(e.0)
+}
+
+/// 执行查询并返回 JSON bytes。
+#[pyfunction]
+#[pyo3(signature = (dsn, sql, params=None, *, fmt="json", readonly=true))]
+fn query_json(
+    py: Python<'_>,
+    dsn: &str,
+    sql: &str,
+    params: Option<&Bound<'_, PyAny>>,
+    fmt: &str,
+    readonly: bool,
+) -> PyResult<Py<PyBytes>> {
+    let bind = bind::from_py(params).map_err(to_py)?;
+    let fmt = Fmt::parse(fmt).map_err(to_py)?;
+    let dial = dialect::for_dsn(dsn).map_err(to_py)?;
+    let dsn_owned = dsn.to_string();
+    let sql_owned = sql.to_string();
+    let out = py
+        .allow_threads(move || dial.query_json(&dsn_owned, &sql_owned, bind, fmt, readonly))
+        .map_err(to_py)?;
+    Ok(PyBytes::new(py, &out.body).unbind())
+}
+
+/// 执行查询并只返回行数（自检与压测用）。
+#[pyfunction]
+#[pyo3(signature = (dsn, sql, params=None, *, readonly=true))]
+fn query_count(
+    py: Python<'_>,
+    dsn: &str,
+    sql: &str,
+    params: Option<&Bound<'_, PyAny>>,
+    readonly: bool,
+) -> PyResult<usize> {
+    let bind = bind::from_py(params).map_err(to_py)?;
+    let dial = dialect::for_dsn(dsn).map_err(to_py)?;
+    let dsn_owned = dsn.to_string();
+    let sql_owned = sql.to_string();
+    py.allow_threads(move || {
+        dial.query_json(&dsn_owned, &sql_owned, bind, Fmt::Json, readonly)
+    })
+    .map(|o| o.rows)
+    .map_err(to_py)
+}
+
+/// 已编译进来的方言列表；第二个布尔值是“本方言可用”。
+#[pyfunction]
+#[pyo3(name = "dialects")]
+fn dialect_list(py: Python<'_>) -> PyResult<Py<PyList>> {
+    let items = vec![
+        ("sqlite", true),
+        ("postgres", false),
+        ("clickhouse", false),
+        ("mysql", false),
+        ("duckdb", false),
+    ];
+    PyList::new(py, items).map(|l| l.unbind())
+}
+
+#[pymodule]
+fn pbatis_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("__protocol__", 1)?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add("__sqlite_version__", rusqlite::version())?;
+    m.add_function(wrap_pyfunction!(query_json, m)?)?;
+    m.add_function(wrap_pyfunction!(query_count, m)?)?;
+    m.add_function(wrap_pyfunction!(dialect_list, m)?)?;
+    Ok(())
+}

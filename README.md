@@ -1,0 +1,79 @@
+# pbatis-core
+
+pbatis 的原生快通道：**查询结果在 Rust 里直接写成 JSON bytes**，不构造 Python 对象。
+
+它不是驱动替换，也不接管事务——SQL 仍由 pbatis 编译，写路径仍走 pbatis 的 DBAPI 连接；这里只负责"只读查询 → JSON"这一段，把 CPython 侧最贵的对象创建和序列化整段下沉。
+
+```python
+import json
+import pbatis_core as core
+
+raw = core.query_json("sqlite:////var/data/app.db", "select id, name from user limit 100")
+rows = json.loads(raw)          # [{'id': 1, 'name': '...'}, ...]
+```
+
+## 为什么需要它
+
+在 CPython 上，Rust 做"逐行建对象"没有意义——对象必须由 CPython 创建，实测只有 1.05×。有量级收益的只有一种做法：**连接、取值、序列化全在 Rust 里完成，Python 只拿到一段 bytes**。
+
+6 万行 × 4 列 SQLite，5 次取最小值：
+
+| 路径 | 耗时 |
+| --- | --- |
+| ORM 实体 `scalars().all()` | 868–1153 ms |
+| `session.dtos(stmt, Dto)`（pbatis 快路径） | 176–207 ms |
+| `fetchall()` + `json.dumps(元组列表)` | ≈ 272 ms |
+| **`pbatis_core.query_json()`** | **43.5 ms** |
+
+对同样"取完再序列化"的 Python 路径约 **6×**；对逐行构造 dict 再 dumps 的写法约 56×（dict 构造本身才是大头）。
+
+## 语义契约
+
+- 输出对齐 `json.dumps(rows, ensure_ascii=False, separators=(",", ":"))`；文本、整数、NULL 逐字节一致。
+- 浮点用 ryu，数值一致但指数写法可能不同（`1e300` vs Python 的 `1e+300`）。
+- `inf` / `nan` 输出 `null`（JSON 无此字面量）。
+- `BLOB` 输出 base64 字符串（RFC 4648）；`NULL` 输出 `null`。
+- 默认 `readonly=True`：SQLite 以 `READ_ONLY` 打开，写语句直接失败。需要读临时表时显式传 `readonly=False`。
+
+## 方言
+
+| 方言 | 状态 | 通道 |
+| --- | --- | --- |
+| SQLite | 可用 | 自序列化（rusqlite bundled） |
+| PostgreSQL | 计划 M1.5 | 自序列化（rust-postgres 二进制协议） |
+| ClickHouse | 计划 M2 | 直通 `FORMAT JSONEachRow` |
+| MySQL | 计划 M3 | 自序列化 |
+| DuckDB | 计划 M4 | 直通 `COPY ... TO STDOUT` |
+
+`core.dialects()` 返回当前编译进来的方言及可用状态；未接入的方言会给出明确报错，不会静默降级。
+
+## API
+
+```python
+query_json(dsn, sql, params=None, *, fmt="json", readonly=True) -> bytes
+query_count(dsn, sql, params=None, *, readonly=True) -> int
+dialects() -> list[tuple[str, bool]]
+```
+
+`params` 可以是序列（位置参数）或字典（命名参数）；`fmt` 取 `"json"` 或 `"ndjson"`（每行一个对象，便于流式落盘）。
+
+## 开发
+
+```bash
+maturin develop --release
+python -m pytest tests -q
+```
+
+测试以"Python 路径为 reference"：文本/整数/NULL 逐字节比对，浮点数值比对（见 `tests/test_consistency.py`）。
+
+## 路线图
+
+- 0.1 SQLite 自序列化 + 语义对齐测试（当前）
+- 0.2 连接池（只读、fork 安全、等连接不持 GIL）
+- 0.3 PostgreSQL（M1.5）
+- 0.4 ClickHouse / DuckDB 直通
+- 0.5 MySQL
+
+## License
+
+MIT

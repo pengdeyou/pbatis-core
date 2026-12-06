@@ -1,0 +1,151 @@
+//! SQLite 方言：rusqlite 直连，逐行取值后用共享写器输出 JSON。
+
+use std::path::Path;
+
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags, Params, Row, Statement};
+
+use crate::bind::Bind;
+use crate::cell::Cell;
+use crate::dialect::{sqlite_path, Caps, Dialect, Fmt, QueryOut};
+use crate::error::{CoreError, Result};
+use crate::json;
+
+pub static SQLITE: Sqlite = Sqlite;
+
+pub struct Sqlite;
+
+impl Dialect for Sqlite {
+    fn name(&self) -> &'static str {
+        "sqlite"
+    }
+
+    fn caps(&self) -> Caps {
+        Caps {
+            server_json: false,
+            arrow: false,
+            named_params: true,
+            embedded: true,
+        }
+    }
+
+    fn query_json(
+        &self,
+        dsn: &str,
+        sql: &str,
+        bind: Bind,
+        fmt: Fmt,
+        readonly: bool,
+    ) -> Result<QueryOut> {
+        let path = sqlite_path(dsn);
+        let flags = if readonly && path != ":memory:" {
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        };
+        let conn = Connection::open_with_flags(Path::new(&path), flags)?;
+        let mut stmt = conn.prepare(sql)?;
+        let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let mut ch = StmtChannel {
+            stmt,
+            columns,
+            bind,
+        };
+        ch.render(fmt)
+    }
+}
+
+struct StmtChannel<'c> {
+    stmt: Statement<'c>,
+    columns: Vec<String>,
+    bind: Bind,
+}
+
+impl StmtChannel<'_> {
+    fn render(&mut self, fmt: Fmt) -> Result<QueryOut> {
+        let heads = json::heads(&self.columns);
+        let ncols = self.columns.len();
+        let mut out: Vec<u8> = Vec::with_capacity(1 << 16);
+        let mut ib = itoa::Buffer::new();
+        let mut fb = ryu::Buffer::new();
+        if fmt == Fmt::Json {
+            json::begin(&mut out);
+        }
+
+        let mut emit = |out: &mut Vec<u8>, ib: &mut itoa::Buffer, fb: &mut ryu::Buffer, row: &Row<'_>, idx: usize| -> Result<()> {
+            if fmt == Fmt::NdJson && idx > 0 {
+                out.push(b'\n');
+            }
+            json::push_row_begin(out, idx == 0 || fmt == Fmt::NdJson);
+            for i in 0..ncols {
+                out.extend_from_slice(&heads[i]);
+                let cell = match row.get_ref(i)? {
+                    ValueRef::Null => Cell::Null,
+                    ValueRef::Integer(v) => Cell::Int(v),
+                    ValueRef::Real(v) => Cell::Float(v),
+                    ValueRef::Text(t) => Cell::Text(std::str::from_utf8(t).map_err(|e| {
+                        CoreError(format!("column {i} is not utf-8: {e}"))
+                    })?),
+                    ValueRef::Blob(b) => Cell::Bytes(b),
+                };
+                json::push_cell(out, cell, ib, fb);
+            }
+            json::push_row_end(out);
+            Ok(())
+        };
+
+        let bind = std::mem::replace(&mut self.bind, Bind::None);
+        let rows = match bind {
+            Bind::None => run(&mut self.stmt, [], &mut |row, idx| {
+                emit(&mut out, &mut ib, &mut fb, row, idx)
+            })?,
+            Bind::Positional(vals) => run(
+                &mut self.stmt,
+                rusqlite::params_from_iter(vals.iter()),
+                &mut |row, idx| emit(&mut out, &mut ib, &mut fb, row, idx),
+            )?,
+            Bind::Named(vals) => {
+                // rusqlite 要求命名参数带前缀，上层的键可能没有 `:`。
+                let keys: Vec<String> = vals
+                    .iter()
+                    .map(|(k, _)| {
+                        if k.starts_with(':') || k.starts_with('@') || k.starts_with('$') {
+                            k.clone()
+                        } else {
+                            format!(":{k}")
+                        }
+                    })
+                    .collect();
+                let refs: Vec<(&str, &dyn rusqlite::ToSql)> = keys
+                    .iter()
+                    .zip(vals.iter())
+                    .map(|(k, (_, v))| (k.as_str(), v as &dyn rusqlite::ToSql))
+                    .collect();
+                run(&mut self.stmt, refs.as_slice(), &mut |row, idx| {
+                    emit(&mut out, &mut ib, &mut fb, row, idx)
+                })?
+            }
+        };
+
+        if fmt == Fmt::Json {
+            json::end(&mut out);
+        }
+        Ok(QueryOut { body: out, rows })
+    }
+}
+
+fn run<P: Params>(
+    stmt: &mut Statement<'_>,
+    params: P,
+    f: &mut dyn FnMut(&Row<'_>, usize) -> Result<()>,
+) -> Result<usize> {
+    let mut rows = stmt.query(params)?;
+    let mut n = 0usize;
+    while let Some(row) = rows.next()? {
+        f(row, n)?;
+        n += 1;
+    }
+    Ok(n)
+}
