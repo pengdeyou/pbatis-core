@@ -13,6 +13,7 @@ mod dialect;
 mod dialects;
 mod error;
 mod json;
+mod pool;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
@@ -20,7 +21,7 @@ use pyo3::types::{PyBytes, PyList};
 use dialect::Fmt;
 use error::CoreError;
 
-fn to_py(e: CoreError) -> PyErr {
+pub(crate) fn to_py(e: CoreError) -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err(e.0)
 }
 
@@ -86,6 +87,7 @@ fn pbatis_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__protocol__", 1)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("__sqlite_version__", rusqlite::version())?;
+    m.add_class::<pool::Pool>()?;
     m.add_function(wrap_pyfunction!(query_json, m)?)?;
     m.add_function(wrap_pyfunction!(query_count, m)?)?;
     m.add_function(wrap_pyfunction!(dialect_list, m)?)?;

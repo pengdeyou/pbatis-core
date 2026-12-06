@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags, Params, Row, Statement};
 
 use crate::bind::Bind;
 use crate::cell::Cell;
-use crate::dialect::{sqlite_path, Caps, Dialect, Fmt, QueryOut};
+use crate::dialect::{sqlite_path, Caps, Conn, Dialect, Fmt, QueryOut};
 use crate::error::{CoreError, Result};
 use crate::json;
 
@@ -29,14 +29,7 @@ impl Dialect for Sqlite {
         }
     }
 
-    fn query_json(
-        &self,
-        dsn: &str,
-        sql: &str,
-        bind: Bind,
-        fmt: Fmt,
-        readonly: bool,
-    ) -> Result<QueryOut> {
+    fn open(&self, dsn: &str, readonly: bool) -> Result<Box<dyn Conn>> {
         let path = sqlite_path(dsn);
         let flags = if readonly && path != ":memory:" {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -46,7 +39,30 @@ impl Dialect for Sqlite {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
         };
         let conn = Connection::open_with_flags(Path::new(&path), flags)?;
-        let mut stmt = conn.prepare(sql)?;
+        Ok(Box::new(SqliteConn { conn }))
+    }
+
+    fn query_json(
+        &self,
+        dsn: &str,
+        sql: &str,
+        bind: Bind,
+        fmt: Fmt,
+        readonly: bool,
+    ) -> Result<QueryOut> {
+        let mut conn = self.open(dsn, readonly)?;
+        conn.query_json(sql, bind, fmt)
+    }
+}
+
+/// 一条 SQLite 连接：池化后重复使用，语句仍按次 prepare。
+pub struct SqliteConn {
+    conn: Connection,
+}
+
+impl Conn for SqliteConn {
+    fn query_json(&mut self, sql: &str, bind: Bind, fmt: Fmt) -> Result<QueryOut> {
+        let stmt = self.conn.prepare(sql)?;
         let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
         let mut ch = StmtChannel {
             stmt,
@@ -54,6 +70,11 @@ impl Dialect for Sqlite {
             bind,
         };
         ch.render(fmt)
+    }
+
+    fn ping(&mut self) -> Result<()> {
+        self.conn.query_row("select 1", [], |_| Ok(()))?;
+        Ok(())
     }
 }
 

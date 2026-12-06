@@ -1,7 +1,7 @@
 //! 尚未实现的方言：保留占位，让 dsn 解析和上层能力探测先跑通。
 
 use crate::bind::Bind;
-use crate::dialect::{Caps, Dialect, Fmt, QueryOut};
+use crate::dialect::{Caps, Conn, Dialect, Fmt, QueryOut};
 use crate::error::{CoreError, Result};
 
 pub struct Stub {
@@ -23,6 +23,10 @@ impl Dialect for Stub {
         }
     }
 
+    fn open(&self, _dsn: &str, _readonly: bool) -> Result<Box<dyn Conn>> {
+        Err(self.missing())
+    }
+
     fn query_json(
         &self,
         _dsn: &str,
@@ -31,10 +35,16 @@ impl Dialect for Stub {
         _fmt: Fmt,
         _readonly: bool,
     ) -> Result<QueryOut> {
-        Err(CoreError(format!(
+        Err(self.missing())
+    }
+}
+
+impl Stub {
+    fn missing(&self) -> CoreError {
+        CoreError(format!(
             "dialect {:?} is not compiled in yet; {}",
             self.name, self.hint
-        )))
+        ))
     }
 }
 

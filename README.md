@@ -47,12 +47,47 @@ rows = json.loads(raw)          # [{'id': 1, 'name': '...'}, ...]
 
 `core.dialects()` 返回当前编译进来的方言及可用状态；未接入的方言会给出明确报错，不会静默降级。
 
+## 连接池
+
+小查询的开销大头是「每次按 dsn 开一条连接」。池化后：
+
+```python
+pool = core.Pool("sqlite:////var/data/app.db", max_size=8)
+pool.query_json("select id, name from user limit 50")
+pool.stats()   # {'size':1,'idle':1,'active':0,'opened':1,'reused':7,…}
+pool.close()
+```
+
+6 万行库上的 `limit 50` 查询，7 次取最小：
+
+| | 每次耗时 |
+| --- | --- |
+| 无池 `query_json` | 0.358 ms |
+| `Pool.query_json` | **0.060 ms**（5.9×） |
+| 一个请求 5 条查询（无池 → 池） | 1.29 ms → 0.29 ms |
+
+三条约束写在实现里：
+
+- **只读**。池里的连接永远是只读的，写路径仍归 pbatis 的 DBAPI 连接，两套池互不共享。
+- **fork 安全**。构造时用 `os.register_at_fork(after_in_child=…)` 注册：子进程一启动就丢掉继承来的连接、代数 +1，旧连接归还时因代数不符被直接关闭。也可以手动 `pool.reset_after_fork()`。
+- **等连接不持 GIL**。获取连接与执行查询都在 `allow_threads` 里，池满时阻塞的是 Rust 线程，不卡解释器。
+
+另外：`:memory:` 会被拒绝（每条连接是独立数据库，池化会串味）；`max_lifetime` / `idle_timeout` 到期主动重建，避免被服务端的 `wait_timeout` 先断掉。
+
 ## API
 
 ```python
 query_json(dsn, sql, params=None, *, fmt="json", readonly=True) -> bytes
 query_count(dsn, sql, params=None, *, readonly=True) -> int
 dialects() -> list[tuple[str, bool]]
+
+Pool(dsn, *, max_size=8, acquire_timeout=5.0, max_lifetime=1800.0,
+     idle_timeout=600.0, readonly=True)
+pool.query_json(sql, params=None, *, fmt="json") -> bytes
+pool.query_count(sql, params=None) -> int
+pool.stats() -> dict
+pool.close()
+pool.reset_after_fork()
 ```
 
 `params` 可以是序列（位置参数）或字典（命名参数）；`fmt` 取 `"json"` 或 `"ndjson"`（每行一个对象，便于流式落盘）。
@@ -68,8 +103,8 @@ python -m pytest tests -q
 
 ## 路线图
 
-- 0.1 SQLite 自序列化 + 语义对齐测试（当前）
-- 0.2 连接池（只读、fork 安全、等连接不持 GIL）
+- 0.1 SQLite 自序列化 + 语义对齐测试
+- 0.2 连接池（只读、fork 安全、等连接不持 GIL）← 当前
 - 0.3 PostgreSQL（M1.5）
 - 0.4 ClickHouse / DuckDB 直通
 - 0.5 MySQL

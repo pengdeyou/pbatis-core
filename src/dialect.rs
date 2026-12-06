@@ -46,9 +46,21 @@ pub struct QueryOut {
     pub rows: usize,
 }
 
+/// 一条活的连接。池里拿出来的就是它。
+pub trait Conn: Send {
+    /// 在这条连接上执行查询并按 `fmt` 序列化。
+    fn query_json(&mut self, sql: &str, bind: Bind, fmt: Fmt) -> Result<QueryOut>;
+
+    /// 健康检查：连接已死（服务端断开、文件被换掉等）返回 Err。
+    fn ping(&mut self) -> Result<()>;
+}
+
 pub trait Dialect: Send + Sync {
     fn name(&self) -> &'static str;
     fn caps(&self) -> Caps;
+
+    /// 新建一条连接。池化时由 `Pool` 调用，也用于无池路径。
+    fn open(&self, dsn: &str, readonly: bool) -> Result<Box<dyn Conn>>;
 
     /// 在只读/读写模式下执行查询，结果按 `fmt` 序列化。
     fn query_json(&self, dsn: &str, sql: &str, bind: Bind, fmt: Fmt, readonly: bool)
