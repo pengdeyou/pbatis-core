@@ -105,7 +105,7 @@ pub fn for_dsn(dsn: &str) -> Result<&'static dyn Dialect> {
         return Ok(&super::dialects::clickhouse::CLICKHOUSE);
     }
     if lower.starts_with("mysql:") {
-        return Ok(&super::dialects::unsupported::MYSQL);
+        return Ok(&super::dialects::mysql::MYSQL);
     }
     if lower.starts_with("duckdb:") {
         return Ok(&super::dialects::duckdb::DUCKDB);

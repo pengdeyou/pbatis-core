@@ -42,7 +42,7 @@ rows = json.loads(raw)          # [{'id': 1, 'name': '...'}, ...]
 | SQLite | 可用 | 自序列化（rusqlite bundled） |
 | PostgreSQL | 可用（0.3） | 自序列化（rust-postgres 二进制协议，流式取行） |
 | ClickHouse | 可用（0.4） | 直通 `FORMAT JSONEachRow`（HTTP，不解析） |
-| MySQL | 计划 M3 | 自序列化 |
+| MySQL | 可用（0.6） | 自序列化（rust-mysql-simple 二进制协议） |
 | DuckDB | 可用（0.5） | 自序列化（duckdb crate，嵌套类型直出） |
 
 `core.dialects()` 返回当前编译进来的方言及可用状态；未接入的方言会给出明确报错，不会静默降级。
@@ -152,6 +152,31 @@ raw = core.query_json("duckdb:///var/data/analytics.db", "select * from read_par
 
 体积提醒：bundled DuckDB 会把 `libduckdb` 静态链进来，`pbatis_core.abi3.so` 从 ~4 MB 涨到 **60 MB**，wheel 尺寸随之变大。如果这个代价不能接受，可以把 DuckDB 拆成独立的 `pbatis-core-duckdb` 包单独发布——能力一样，只是装的时候要额外一步。
 
+## MySQL
+
+```python
+raw = core.query_json("mysql://user:pass@127.0.0.1:3306/app", "select id, name from user limit 100")
+```
+
+纯 Rust 协议实现（`mysql` crate，不带 C 依赖），二进制协议逐行取值：
+
+- **DECIMAL / JSON 列**：协议里都是字节串。DECIMAL 校验成合法十进制后按 JSON 数字写出（`0.30` 不会变成 `0.3` 的浮点误差，也不会丢 scale）；JSON 列原样透传。
+- **无符号整数**：超出 `i64` 的（如 `18446744073709551615`）按十进制文本写出，不丢精度。
+- **BIT(1..64)** 按大端整数输出；`DATE` → `2026-12-06`，`DATETIME/TIMESTAMP` 带微秒时输出 `2026-12-06 08:30:00.123456`；非 UTF-8 的 `BLOB` 走 base64。
+- 只支持位置参数 `?`（MySQL 协议本身没有命名参数），传字典会在 prepare 前报错。
+- 只读连接用 `SET SESSION TRANSACTION READ ONLY`（MySQL 5.6+；老 MariaDB 不支持时忽略，语义上仍是只读查询）。
+- dsn 归一：`mysql+pymysql://`、`mariadb://` 都会落到这个方言。
+
+6 万行 × 4 列（`int/varchar/double/tinyint`），7 次取最小：
+
+| 路径 | 耗时 | 输出 |
+| --- | --- | --- |
+| PyMySQL 新建连接 + tuple + `json.dumps` | 1204 ms | 4.3 MB |
+| PyMySQL 复用连接 + tuple + `json.dumps` | 1290 ms | 4.3 MB |
+| PyMySQL 复用连接 + DictCursor + `json.dumps` | 1901 ms | 4.3 MB |
+| **`core.query_json()`** | **444 ms** | 3.8 MB |
+| **`core.Pool.query_json()`** | **290 ms** | **4.4× vs tuple / 6.6× vs dict** |
+
 ## API
 
 ```python
@@ -185,8 +210,8 @@ python -m pytest tests -q
 - 0.2 连接池（只读、fork 安全、等连接不持 GIL）
 - 0.3 PostgreSQL（M1.5）
 - 0.4 ClickHouse 直通（HTTP + `FORMAT JSONEachRow`）
-- 0.5 DuckDB（嵌套类型 + 分析库）← 当前
-- 0.6 MySQL
+- 0.5 DuckDB（嵌套类型 + 分析库）
+- 0.6 MySQL（自序列化 + dsn 归一）← 当前
 
 ## License
 

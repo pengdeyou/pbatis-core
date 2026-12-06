@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.6.0] - 2026-12-06
+
+### Added
+- MySQL 方言（`mysql://`、`mysql+pymysql://`、`mariadb://`）：`mysql` crate（纯 Rust，rustls + rustls-tls-ring，无 C 依赖），二进制协议 `exec_iter` 流式取行、共享写器直出 JSON。
+- 类型：整数/浮点/`DECIMAL`（校验后按十进制文本写，保 scale）/`JSON`（原样透传）/`BIT`（大端整数）/`DATE`、`TIME`、`DATETIME`、`TIMESTAMP`（微秒按需）/非 UTF-8 `BLOB` → base64；超出 `i64` 的无符号整数按十进制文本输出。
+- dsn 解析：`user:pass@host:port/db`、IPv6 `[::1]:3306`、百分号转义；连接时 `SET NAMES utf8mb4`。
+- 测试 `tests/test_mysql.py` 10 例；CI 加 `services.mysql`（mysql:8.4）+ `PBCORE_MYSQL_DSN`。
+
+### Changed
+- `dialects()` 里 mysql 变为可用；`src/dialects/unsupported.rs` 占位删除。
+- 只读连接用 `SET SESSION TRANSACTION READ ONLY`（5.6+；老 MariaDB 不支持时忽略）。
+
+### Notes
+- MySQL 协议没有命名参数：`params` 传字典会在 prepare 前明确报错，只接受 `?` 位置参数。
+- 实测 6 万行 × 4 列（7 次取最小）：PyMySQL 复用连接 + tuple + `json.dumps` 1290 ms、DictCursor 1901 ms、`core.query_json` 444 ms、`core.Pool.query_json` **290 ms（4.4× / 6.6×）**。
+- CI：aarch64 改用原生 `ubuntu-24.04-arm` runner（manylinux 交叉 g++ 7.5 编不了 bundled libduckdb）；macOS 显式 `MACOSX_DEPLOYMENT_TARGET=10.13`（libduckdb 用 aligned deallocation）。
+
 ## [0.5.0] - 2026-12-06
 
 ### Added

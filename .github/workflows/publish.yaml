@@ -34,9 +34,21 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: testdb
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -uroot -psecret"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     env:
       PBCORE_CH_DSN: clickhouse://default:secret@127.0.0.1:8123/default
       PBCORE_PG_DSN: postgres://postgres:secret@127.0.0.1:5432/testdb
+      PBCORE_MYSQL_DSN: mysql://root:secret@127.0.0.1:3306/testdb
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
