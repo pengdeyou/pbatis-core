@@ -17,12 +17,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: PyO3/maturin-action@v1
-        with:
-          command: develop
-          args: --release
-          manylinux: "2_28"
-      - run: pip install pytest && pytest tests -q
+      - run: pip install maturin pytest
+      - run: maturin build --release --out dist
+      - run: pip install dist/*.whl && pytest tests -q
 
   build:
     name: wheel ${{ matrix.target }}
