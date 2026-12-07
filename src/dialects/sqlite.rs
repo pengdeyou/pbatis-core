@@ -46,18 +46,6 @@ impl Dialect for Sqlite {
         Ok(Box::new(SqliteConn { conn }))
     }
 
-    fn query_json(
-        &self,
-        dsn: &str,
-        sql: &str,
-        bind: Bind,
-        fmt: Fmt,
-        readonly: bool,
-    ) -> Result<QueryOut> {
-        let mut conn = self.open(dsn, readonly)?;
-        conn.query_json(sql, bind, fmt)
-    }
-
     fn query_arrow(&self, dsn: &str, sql: &str, bind: Bind, readonly: bool) -> Result<QueryOut> {
         let mut conn = self.open(dsn, readonly)?;
         conn.query_arrow(sql, bind)
@@ -72,7 +60,14 @@ pub struct SqliteConn {
 }
 
 impl Conn for SqliteConn {
-    fn query_json(&mut self, sql: &str, bind: Bind, fmt: Fmt) -> Result<QueryOut> {
+    fn query_json_chunks(
+        &mut self,
+        sql: &str,
+        bind: Bind,
+        fmt: Fmt,
+        chunk: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
         let stmt = self.conn.prepare_cached(sql)?;
         let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
         let mut ch = StmtChannel {
@@ -80,7 +75,7 @@ impl Conn for SqliteConn {
             columns,
             bind,
         };
-        ch.render(fmt)
+        ch.render(fmt, chunk, sink)
     }
 
     fn query_arrow(&mut self, sql: &str, bind: Bind) -> Result<QueryOut> {
@@ -206,7 +201,12 @@ struct StmtChannel<'c> {
 }
 
 impl StmtChannel<'_> {
-    fn render(&mut self, fmt: Fmt) -> Result<QueryOut> {
+    fn render(
+        &mut self,
+        fmt: Fmt,
+        chunk: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
         let heads = json::heads(&self.columns);
         let ncols = self.columns.len();
         let mut out: Vec<u8> = Vec::with_capacity(1 << 16);
@@ -220,7 +220,8 @@ impl StmtChannel<'_> {
                     ib: &mut itoa::Buffer,
                     fb: &mut ryu::Buffer,
                     row: &Row<'_>,
-                    idx: usize|
+                    idx: usize,
+                    sink: &mut dyn FnMut(&[u8]) -> Result<()>|
          -> Result<()> {
             if fmt == Fmt::NdJson && idx > 0 {
                 out.push(b'\n');
@@ -241,18 +242,22 @@ impl StmtChannel<'_> {
                 json::push_cell(out, cell, ib, fb);
             }
             json::push_row_end(out);
+            if out.len() >= chunk {
+                sink(out)?;
+                out.clear();
+            }
             Ok(())
         };
 
         let bind = std::mem::replace(&mut self.bind, Bind::None);
         let rows = match bind {
             Bind::None => run(&mut self.stmt, [], &mut |row, idx| {
-                emit(&mut out, &mut ib, &mut fb, row, idx)
+                emit(&mut out, &mut ib, &mut fb, row, idx, sink)
             })?,
             Bind::Positional(vals) => run(
                 &mut self.stmt,
                 rusqlite::params_from_iter(vals.iter()),
-                &mut |row, idx| emit(&mut out, &mut ib, &mut fb, row, idx),
+                &mut |row, idx| emit(&mut out, &mut ib, &mut fb, row, idx, sink),
             )?,
             Bind::Named(vals) => {
                 // rusqlite 要求命名参数带前缀，上层的键可能没有 `:`。
@@ -272,7 +277,7 @@ impl StmtChannel<'_> {
                     .map(|(k, (_, v))| (k.as_str(), v as &dyn rusqlite::ToSql))
                     .collect();
                 run(&mut self.stmt, refs.as_slice(), &mut |row, idx| {
-                    emit(&mut out, &mut ib, &mut fb, row, idx)
+                    emit(&mut out, &mut ib, &mut fb, row, idx, sink)
                 })?
             }
         };
@@ -280,7 +285,10 @@ impl StmtChannel<'_> {
         if fmt == Fmt::Json {
             json::end(&mut out);
         }
-        Ok(QueryOut { body: out, rows })
+        if !out.is_empty() {
+            sink(&out)?;
+        }
+        Ok(rows)
     }
 }
 

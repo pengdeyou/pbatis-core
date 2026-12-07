@@ -112,7 +112,10 @@ fn textual_param(v: &pyo3::Bound<'_, pyo3::PyAny>) -> Result<Option<String>> {
 
     let ty = v.get_type();
     let name = ty.name().map(|n| n.to_string()).unwrap_or_default();
-    if !matches!(name.as_str(), "datetime" | "date" | "time" | "Decimal" | "UUID") {
+    if !matches!(
+        name.as_str(),
+        "datetime" | "date" | "time" | "Decimal" | "UUID"
+    ) {
         return Ok(None);
     }
     let module = ty.module().map(|m| m.to_string()).unwrap_or_default();

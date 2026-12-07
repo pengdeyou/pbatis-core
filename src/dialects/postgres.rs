@@ -56,18 +56,6 @@ impl Dialect for Pg {
         }))
     }
 
-    fn query_json(
-        &self,
-        dsn: &str,
-        sql: &str,
-        bind: Bind,
-        fmt: Fmt,
-        readonly: bool,
-    ) -> Result<QueryOut> {
-        let mut conn = self.open(dsn, readonly)?;
-        conn.query_json(sql, bind, fmt)
-    }
-
     fn query_arrow(&self, dsn: &str, sql: &str, bind: Bind, readonly: bool) -> Result<QueryOut> {
         let mut conn = self.open(dsn, readonly)?;
         conn.query_arrow(sql, bind)
@@ -105,7 +93,14 @@ impl PgConn {
 }
 
 impl Conn for PgConn {
-    fn query_json(&mut self, sql: &str, bind: Bind, fmt: Fmt) -> Result<QueryOut> {
+    fn query_json_chunks(
+        &mut self,
+        sql: &str,
+        bind: Bind,
+        fmt: Fmt,
+        chunk: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
         let params: Vec<PgParam> = match bind {
             Bind::None => Vec::new(),
             Bind::Positional(vals) => vals.into_iter().map(PgParam).collect(),
@@ -130,6 +125,9 @@ impl Conn for PgConn {
         }
 
         // 流式取行：边取边写，避免把整个结果集先塞进 Vec<Row>
+        // 取消令牌要在借用 client 之前取：它自己就是一条独立短连，断开时用它让
+        // 服务端停下这条查询（drop 才不会一直等结果灌完）
+        let cancel = self.client.cancel_token();
         let mut rows = self
             .client
             .query_raw(&stmt, params.iter().map(|p| p as &(dyn ToSql + Sync)))
@@ -147,12 +145,26 @@ impl Conn for PgConn {
             }
             json::push_row_end(&mut out);
             n += 1;
+            if out.len() >= chunk {
+                if let Err(e) = sink(&out) {
+                    // 消费端不要了：先把服务端的查询取消掉，再往上抛
+                    let _ = cancel.cancel_query(NoTls);
+                    return Err(e);
+                }
+                out.clear();
+            }
         }
 
         if fmt == Fmt::Json {
             json::end(&mut out);
         }
-        Ok(QueryOut { body: out, rows: n })
+        if !out.is_empty() {
+            if let Err(e) = sink(&out) {
+                let _ = cancel.cancel_query(NoTls);
+                return Err(e);
+            }
+        }
+        Ok(n)
     }
 
     fn query_arrow(&mut self, sql: &str, bind: Bind) -> Result<QueryOut> {
@@ -481,7 +493,10 @@ pub fn encode_numeric(
     let point = int_part.len() as i32 + exp;
     let len = digits.len() as i32;
     let (whole, frac) = if point <= 0 {
-        ("".to_string(), format!("{}{}", "0".repeat((-point) as usize), digits))
+        (
+            "".to_string(),
+            format!("{}{}", "0".repeat((-point) as usize), digits),
+        )
     } else if point >= len {
         (
             format!("{}{}", digits, "0".repeat((point - len) as usize)),
@@ -663,6 +678,9 @@ mod tests {
     #[test]
     fn numeric_nan() {
         let bytes = encode_numeric("NaN").unwrap();
-        assert_eq!(PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap().0, "NaN");
+        assert_eq!(
+            PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap().0,
+            "NaN"
+        );
     }
 }

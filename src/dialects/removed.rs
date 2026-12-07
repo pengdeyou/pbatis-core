@@ -5,7 +5,7 @@
 //! 需要走 DuckDB 的地方直接用 `duckdb` 这个 Python 包即可。
 
 use crate::bind::Bind;
-use crate::dialect::{Caps, Conn, Dialect, Fmt, QueryOut};
+use crate::dialect::{Caps, Conn, Dialect, Fmt};
 use crate::error::{CoreError, Result};
 
 pub struct Stub {
@@ -31,14 +31,16 @@ impl Dialect for Stub {
         Err(self.missing())
     }
 
-    fn query_json(
+    fn stream_json(
         &self,
         _dsn: &str,
         _sql: &str,
         _bind: Bind,
         _fmt: Fmt,
+        _chunk: usize,
         _readonly: bool,
-    ) -> Result<QueryOut> {
+        _sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
         Err(self.missing())
     }
 }

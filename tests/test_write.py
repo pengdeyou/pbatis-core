@@ -172,8 +172,8 @@ def test_clickhouse_has_no_transactions():
     pool = core.Pool(CH, readonly=False)
     with pytest.raises(RuntimeError, match="事务"):
         pool.transaction()
-    with pytest.raises(RuntimeError, match="clickhouse"):
-        pool.execute("select 1")
+    # 写入已经接通（走 HTTP 直发，没有事务语义），但事务依然不存在
+    assert pool.execute("select 1") == 0
     pool.close()
 
 def test_datetime_param_compares_like_stored_text(db):

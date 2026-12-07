@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.11.0] - 2026-12-08
+
+### Added
+- **`stream_json()`：分块查询**。`stream_json(dsn, sql, params, fmt=…, chunk=65536)`
+  返回可迭代对象，每攒够 `chunk` 字节就交一块，拼起来与 `query_json` 逐字节一致。
+  SQLite / PostgreSQL / MySQL 在取行循环里就地 flush；ClickHouse 走
+  `FORMAT JSONEachRow` 边读边切。
+- **`JsonStream.close()`：显式取消**。客户端断开时调它，生产端 20ms 内收手。
+  不能靠丢掉接收端取消——接收端正阻塞在 `recv` 里，drop 要先拿锁，那一下就死锁，
+  所以用「取消位 + `recv_timeout(20ms)` 轮询 + 关掉时丢掉接收端」三步。
+- **PostgreSQL 取消会真的停到服务端**：`sink` 报错时发 `CancelRequest`。不发的话，
+  断开一个客户端等于让数据库把整条查询跑完——`tokio-postgres` 的 `drop` 要等服务端
+  确认关闭才返回，而服务端正忙着往这条连接灌结果。实测 110 万行查询断连后，服务端
+  backend 从「一直 active」变成立刻消失。
+- **`Conn::query_json_chunks`**，`query_json` 变成它的 `usize::MAX` 包装（一次性
+  行为完全等价）。
+
+### Changed
+- 方言的 `query_json` 默认实现改为走 `stream_json`；`Dialect::stream_json` 默认实现
+  是「开一条连接 + 分块取」。
+
 ## [0.10.0] - 2026-12-07
 
 ### Added

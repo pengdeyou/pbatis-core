@@ -49,18 +49,6 @@ impl Dialect for Mysql {
         Ok(Box::new(MyConn { conn, in_tx: false }))
     }
 
-    fn query_json(
-        &self,
-        dsn: &str,
-        sql: &str,
-        bind: Bind,
-        fmt: Fmt,
-        readonly: bool,
-    ) -> Result<QueryOut> {
-        let mut conn = self.open(dsn, readonly)?;
-        conn.query_json(sql, bind, fmt)
-    }
-
     fn query_arrow(&self, dsn: &str, sql: &str, bind: Bind, readonly: bool) -> Result<QueryOut> {
         let mut conn = self.open(dsn, readonly)?;
         conn.query_arrow(sql, bind)
@@ -74,7 +62,14 @@ pub struct MyConn {
 }
 
 impl Conn for MyConn {
-    fn query_json(&mut self, sql: &str, bind: Bind, fmt: Fmt) -> Result<QueryOut> {
+    fn query_json_chunks(
+        &mut self,
+        sql: &str,
+        bind: Bind,
+        fmt: Fmt,
+        chunk: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
         let mut res = match bind {
             Bind::None => self.conn.exec_iter(sql, ()).map_err(sql_err)?,
             Bind::Positional(vals) => {
@@ -125,12 +120,19 @@ impl Conn for MyConn {
             }
             json::push_row_end(&mut out);
             n += 1;
+            if out.len() >= chunk {
+                sink(&out)?;
+                out.clear();
+            }
         }
 
         if fmt == Fmt::Json {
             json::end(&mut out);
         }
-        Ok(QueryOut { body: out, rows: n })
+        if !out.is_empty() {
+            sink(&out)?;
+        }
+        Ok(n)
     }
 
     fn query_arrow(&mut self, sql: &str, bind: Bind) -> Result<QueryOut> {

@@ -48,8 +48,29 @@ pub struct QueryOut {
 
 /// 一条活的连接。池里拿出来的就是它。
 pub trait Conn: Send {
-    /// 在这条连接上执行查询并按 `fmt` 序列化。
-    fn query_json(&mut self, sql: &str, bind: Bind, fmt: Fmt) -> Result<QueryOut>;
+    /// 在这条连接上执行查询，每攒够 `chunk` 字节就交给 `sink`，返回行数。
+    ///
+    /// 这是唯一的查询实现：一次性取回整块 body 的 `query_json` 就是它加一个
+    /// ``usize::MAX`` 的阈值，两条路不会走散。真正的流式在驱动层——结果集是多少
+    /// 行，内存里就只压着不到 `chunk` 字节。
+    fn query_json_chunks(
+        &mut self,
+        sql: &str,
+        bind: Bind,
+        fmt: Fmt,
+        chunk: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize>;
+
+    /// 在这条连接上执行查询并按 `fmt` 序列化，一次返回整块 body。
+    fn query_json(&mut self, sql: &str, bind: Bind, fmt: Fmt) -> Result<QueryOut> {
+        let mut body: Vec<u8> = Vec::with_capacity(1 << 16);
+        let rows = self.query_json_chunks(sql, bind, fmt, usize::MAX, &mut |bytes| {
+            body.extend_from_slice(bytes);
+            Ok(())
+        })?;
+        Ok(QueryOut { body, rows })
+    }
 
     /// 在这条连接上执行查询并输出 Arrow IPC。
     ///
@@ -114,6 +135,8 @@ pub trait Dialect: Send + Sync {
     fn open(&self, dsn: &str, readonly: bool) -> Result<Box<dyn Conn>>;
 
     /// 在只读/读写模式下执行查询，结果按 `fmt` 序列化。
+    ///
+    /// 默认实现就是 `stream_json` 不限阈值：两条路只有一处实现，不会走散。
     fn query_json(
         &self,
         dsn: &str,
@@ -121,7 +144,31 @@ pub trait Dialect: Send + Sync {
         bind: Bind,
         fmt: Fmt,
         readonly: bool,
-    ) -> Result<QueryOut>;
+    ) -> Result<QueryOut> {
+        let mut body: Vec<u8> = Vec::with_capacity(1 << 16);
+        let rows = self.stream_json(dsn, sql, bind, fmt, usize::MAX, readonly, &mut |bytes| {
+            body.extend_from_slice(bytes);
+            Ok(())
+        })?;
+        Ok(QueryOut { body, rows })
+    }
+
+    /// 拿一条新连接执行查询，边取边交给 `sink`。
+    ///
+    /// 默认实现走连接的分块查询；方言不需要为流式单独实现。
+    fn stream_json(
+        &self,
+        dsn: &str,
+        sql: &str,
+        bind: Bind,
+        fmt: Fmt,
+        chunk: usize,
+        readonly: bool,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
+        let mut conn = self.open(dsn, readonly)?;
+        conn.query_json_chunks(sql, bind, fmt, chunk, sink)
+    }
 
     /// 拿一条新连接执行查询，输出 Arrow IPC。
     ///
