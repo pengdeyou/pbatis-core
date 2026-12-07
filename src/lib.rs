@@ -111,6 +111,29 @@ fn execute(
     .map_err(to_py)
 }
 
+/// 执行一条 INSERT，返回 ``(影响行数, 自增主键)``。
+///
+/// 自增主键只有 SQLite / MySQL 的驱动会直接给；PostgreSQL 没有这个概念，
+/// 第二项是 None，要 id 得自己写 ``RETURNING``。
+#[pyfunction]
+fn execute_id(
+    py: Python<'_>,
+    dsn: &str,
+    sql: &str,
+    params: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(usize, Option<i64>)> {
+    let bind = bind::from_py(params).map_err(to_py)?;
+    let dsn = dialect::normalize_dsn(dsn);
+    let dial = dialect::for_dsn(&dsn).map_err(to_py)?;
+    let dsn_owned = dsn.clone();
+    let sql_owned = sql.to_string();
+    py.allow_threads(move || {
+        let mut conn = dial.open(&dsn_owned, false)?;
+        conn.execute_id(&sql_owned, bind)
+    })
+    .map_err(to_py)
+}
+
 /// 这个 dsn 背后的方言能不能输出 Arrow（只查能力位，不连库）。
 #[pyfunction]
 fn supports_arrow(dsn: &str) -> PyResult<bool> {
@@ -144,6 +167,7 @@ fn pbatis_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(query_count, m)?)?;
     m.add_function(wrap_pyfunction!(query_arrow, m)?)?;
     m.add_function(wrap_pyfunction!(execute, m)?)?;
+    m.add_function(wrap_pyfunction!(execute_id, m)?)?;
     m.add_function(wrap_pyfunction!(supports_arrow, m)?)?;
     m.add_function(wrap_pyfunction!(dialect_list, m)?)?;
     Ok(())

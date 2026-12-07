@@ -200,6 +200,13 @@ impl Conn for MyConn {
         Ok(self.conn.affected_rows() as usize)
     }
 
+    fn execute_id(&mut self, sql: &str, bind: Bind) -> Result<(usize, Option<i64>)> {
+        let n = self.execute(sql, bind)?;
+        let id = self.conn.last_insert_id();
+        // MySQL 不给自增列时回 0，那不是有效 id，别当成有值
+        Ok((n, if id == 0 { None } else { Some(id as i64) }))
+    }
+
     fn begin(&mut self) -> Result<()> {
         if self.in_tx {
             return Err(CoreError("mysql: 已经有事务在跑，不能嵌套".into()));

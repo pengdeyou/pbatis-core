@@ -200,3 +200,58 @@ def test_datetime_param_compares_like_stored_text(db):
         {"at": datetime.datetime(2026, 4, 1, 9, 0)},
     )
     assert json.loads(got) == [{"id": 1}, {"id": 2}]
+
+
+def test_execute_id_sqlite(db):
+    """SQLite 的 last_insert_rowid 直接给：插一行拿到真 id。"""
+    pool = core.Pool(dsn(db), readonly=False)
+    rows, new_id = pool.execute_id("insert into t (name) values (?)", ["c"])
+    assert (rows, new_id) == (1, 3)
+    rows, new_id = pool.execute_id("insert into t (name) values (?)", ["d"])
+    assert new_id == 4
+    pool.close()
+
+
+def test_execute_id_does_not_leak_between_connections(db):
+    """两条连接各插一行，各自拿到自己的 id，不串。"""
+    pool = core.Pool(dsn(db), readonly=False)
+    assert pool.execute_id("insert into t (name) values ('e')")[1] == 3
+    pool.close()
+    pool = core.Pool(dsn(db), readonly=False)
+    assert pool.execute_id("insert into t (name) values ('f')")[1] == 4
+    pool.close()
+
+
+def test_execute_id_in_transaction(db):
+    pool = core.Pool(dsn(db), readonly=False)
+    with pool.transaction() as tx:
+        _, new_id = tx.execute_id("insert into t (name) values ('g')")
+        assert new_id == 3
+        tx.rollback()
+    assert pool.query_count("select * from t") == 2
+    pool.close()
+
+
+@pytest.mark.skipif(not MYSQL, reason="没有 PBCORE_MYSQL_DSN")
+def test_execute_id_mysql():
+    pool = core.Pool(MYSQL, readonly=False)
+    pool.execute("drop table if exists t_id")
+    pool.execute("create table t_id (id bigint primary key auto_increment, name varchar(20))")
+    assert pool.execute_id("insert into t_id (name) values ('a')") == (1, 1)
+    assert pool.execute_id("insert into t_id (name) values ('b')") == (1, 2)
+    # 显式给 id 时 MySQL 在 OK 包里回的就是这个 id（不是 0，也不是编出来的）
+    assert pool.execute_id("insert into t_id (id, name) values (100, 'c')")[1] == 100
+    pool.execute("drop table t_id")
+    pool.close()
+
+
+@pytest.mark.skipif(not PG, reason="没有 PBCORE_PG_DSN")
+def test_execute_id_postgres_has_none():
+    """PG 没有 last_insert_id：第二项必须是 None，别编一个出来。"""
+    pool = core.Pool(PG, readonly=False)
+    pool.execute("drop table if exists t_id")
+    pool.execute("create table t_id (id serial primary key, name varchar(20))")
+    rows, new_id = pool.execute_id("insert into t_id (name) values ('a')")
+    assert rows == 1 and new_id is None
+    pool.execute("drop table t_id")
+    pool.close()

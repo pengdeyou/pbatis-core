@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.10.0] - 2026-12-07
+
+### Added
+- **`execute_id()`：插入并带回自增主键**。`Pool.execute_id` / `Transaction.execute_id` /
+  模块级 `execute_id(dsn, sql, params)` 返回 `(影响行数, 主键或 None)`。SQLite 取
+  `last_insert_rowid()`，MySQL 取 OK 包里的 `last_insert_id`，PostgreSQL 没有这个机制，
+  第二项固定 `None`（要 id 得走 `RETURNING`，由 pboot-pbatis 的 `db.insert` 补）。
+
+### Changed
+- **PostgreSQL 每条连接缓存已解析语句**（上限 128 条，满了整表清空）。PG 的
+  `prepare` 是一次 Parse+Describe 往返，远程库上等于每次查询多一个 RTT。本机端口
+  转发环境下 `select 1` 从 11.6ms 降到 11.1ms（该环境 RTT 被放大了，按真实 0.5ms
+  RTT 估算约省一次往返）。
+- **SQLite 改用 `prepare_cached`**：同一连接上重复的 SQL 不再逐次解析。`select 1`
+  14.7µs → 14.4µs，收益不大但没代价。
+
+### Notes
+- 语句缓存挂在连接上，连接还回池里缓存仍在；`close()` 之后随连接一起释放。
+- 缓存不感知 DDL：`ALTER TABLE` 之后同一条 SQL 若已缓存，可能用到旧的列布局。改表结构
+  后请重建池（`close_pools()` 或重启进程），和 MySQL 驱动的语句缓存是同一类取舍。
+
 ## [0.9.4] - 2026-12-07
 
 ### Fixed

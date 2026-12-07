@@ -69,6 +69,15 @@ pub trait Conn: Send {
         ))
     }
 
+    /// 执行一条 INSERT 并带回自增主键。
+    ///
+    /// 默认实现只执行、不给 id：拿不到就别瞎猜。SQLite / MySQL 由驱动直接给；
+    /// PostgreSQL 没有这个东西，要走 ``RETURNING``（由上层补）。
+    fn execute_id(&mut self, sql: &str, bind: Bind) -> Result<(usize, Option<i64>)> {
+        let n = self.execute(sql, bind)?;
+        Ok((n, None))
+    }
+
     /// 开事务。已经有事务在跑就报错。
     fn begin(&mut self) -> Result<()> {
         Err(crate::error::CoreError(

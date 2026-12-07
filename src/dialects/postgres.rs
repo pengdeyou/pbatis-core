@@ -3,11 +3,12 @@
 //! 参数只支持位置参数（`$1, $2 …`）：PG 本身没有命名参数，上层应传 list/tuple。
 //! 只读连接在会话层设置 `default_transaction_read_only=on`，写语句会被服务端拒绝。
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
-use postgres::{Client, Config, NoTls, Row};
+use postgres::{Client, Config, NoTls, Row, Statement};
 use postgres_types::Kind;
 use postgres_types::{to_sql_checked, FromSql, IsNull, ToSql, Type};
 
@@ -49,6 +50,7 @@ impl Dialect for Pg {
         }
         let client = cfg.connect(NoTls).map_err(pg_err)?;
         Ok(Box::new(PgConn {
+            stmts: HashMap::new(),
             client,
             in_tx: false,
         }))
@@ -73,9 +75,33 @@ impl Dialect for Pg {
 }
 
 pub struct PgConn {
+    /// 已解析的语句。PG 的 `prepare` 是一次 Parse+Describe 往返，
+    /// 远程库上就是多一个 RTT，缓存下来同一条 SQL 只付一次。
+    ///
+    /// 必须声明在 `client` 前面：Rust 按声明顺序析构，语句引用了客户端内部
+    /// 的语句表，先丢客户端再丢语句会踩到已释放内存。
+    stmts: HashMap<String, Statement>,
     client: Client,
     /// 事务由我们自己发 BEGIN/COMMIT 管，驱动不知道，得在这儿记账。
     in_tx: bool,
+}
+
+/// 一条连接上最多记多少条语句。满了整表清空：真实应用里 SQL 形态很少，
+/// 能走到这里说明是动态拼 SQL，清掉比逐条淘汰更省事，也不会漏内存。
+const STMT_CACHE_CAP: usize = 128;
+
+impl PgConn {
+    fn prepared(&mut self, sql: &str) -> Result<Statement> {
+        if let Some(stmt) = self.stmts.get(sql) {
+            return Ok(stmt.clone());
+        }
+        let stmt = self.client.prepare(sql).map_err(pg_err)?;
+        if self.stmts.len() >= STMT_CACHE_CAP {
+            self.stmts.clear();
+        }
+        self.stmts.insert(sql.to_string(), stmt.clone());
+        Ok(stmt)
+    }
 }
 
 impl Conn for PgConn {
@@ -89,7 +115,7 @@ impl Conn for PgConn {
                 ))
             }
         };
-        let stmt = self.client.prepare(sql).map_err(pg_err)?;
+        let stmt = self.prepared(sql)?;
         let columns = stmt.columns();
         let names: Vec<String> = columns.iter().map(|c| c.name().to_string()).collect();
         let types: Vec<Type> = columns.iter().map(|c| c.type_().clone()).collect();
@@ -139,7 +165,7 @@ impl Conn for PgConn {
                 ))
             }
         };
-        let stmt = self.client.prepare(sql).map_err(pg_err)?;
+        let stmt = self.prepared(sql)?;
         let columns = stmt.columns();
         let names: Vec<String> = columns.iter().map(|c| c.name().to_string()).collect();
         let types: Vec<Type> = columns.iter().map(|c| c.type_().clone()).collect();
@@ -178,7 +204,7 @@ impl Conn for PgConn {
                 ))
             }
         };
-        let stmt = self.client.prepare(sql).map_err(pg_err)?;
+        let stmt = self.prepared(sql)?;
         let refs: Vec<&(dyn ToSql + Sync)> =
             params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
         let n = self.client.execute(&stmt, &refs).map_err(pg_err)?;

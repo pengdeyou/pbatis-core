@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags, Params, Row, Statement};
+use rusqlite::{CachedStatement, Connection, OpenFlags, Params, Row};
 
 use crate::arrow_out::{self, Val};
 use crate::bind::Bind;
@@ -64,14 +64,16 @@ impl Dialect for Sqlite {
     }
 }
 
-/// 一条 SQLite 连接：池化后重复使用，语句仍按次 prepare。
+/// 一条 SQLite 连接：池化后重复使用，语句走 rusqlite 的连接级缓存。
+///
+/// `prepare_cached` 按 SQL 文本缓存已编译的语句，同一连接上重复的查询不再解析一次。
 pub struct SqliteConn {
     conn: Connection,
 }
 
 impl Conn for SqliteConn {
     fn query_json(&mut self, sql: &str, bind: Bind, fmt: Fmt) -> Result<QueryOut> {
-        let stmt = self.conn.prepare(sql)?;
+        let stmt = self.conn.prepare_cached(sql)?;
         let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
         let mut ch = StmtChannel {
             stmt,
@@ -82,7 +84,7 @@ impl Conn for SqliteConn {
     }
 
     fn query_arrow(&mut self, sql: &str, bind: Bind) -> Result<QueryOut> {
-        let stmt = self.conn.prepare(sql)?;
+        let stmt = self.conn.prepare_cached(sql)?;
         let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
         let ncols = columns.len();
         let mut cols: Vec<Vec<Val>> = vec![Vec::new(); ncols];
@@ -153,6 +155,11 @@ impl Conn for SqliteConn {
         Ok(n)
     }
 
+    fn execute_id(&mut self, sql: &str, bind: Bind) -> Result<(usize, Option<i64>)> {
+        let n = self.execute(sql, bind)?;
+        Ok((n, Some(self.conn.last_insert_rowid())))
+    }
+
     fn begin(&mut self) -> Result<()> {
         if self.conn.is_autocommit() {
             self.conn.execute_batch("BEGIN")?;
@@ -193,7 +200,7 @@ fn named_keys(vals: &[(String, crate::bind::Val)]) -> Vec<String> {
 }
 
 struct StmtChannel<'c> {
-    stmt: Statement<'c>,
+    stmt: CachedStatement<'c>,
     columns: Vec<String>,
     bind: Bind,
 }
@@ -278,7 +285,7 @@ impl StmtChannel<'_> {
 }
 
 fn run<P: Params>(
-    stmt: &mut Statement<'_>,
+    stmt: &mut rusqlite::Statement<'_>,
     params: P,
     f: &mut dyn FnMut(&Row<'_>, usize) -> Result<()>,
 ) -> Result<usize> {

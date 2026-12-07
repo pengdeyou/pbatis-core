@@ -434,6 +434,32 @@ impl Pool {
             .map_err(crate::to_py)
     }
 
+    /// 执行一条 INSERT，返回 ``(影响行数, 自增主键)``；方言拿不到主键时第二项是 None。
+    #[pyo3(signature = (sql, params=None))]
+    fn execute_id(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(usize, Option<i64>)> {
+        let bind = crate::bind::from_py(params).map_err(crate::to_py)?;
+        py.allow_threads(|| {
+            if self.inner.readonly {
+                return Err(CoreError(
+                    "这个池是只读的；写要用 Pool(dsn, readonly=False)".to_string(),
+                ));
+            }
+            let mut lease = self.inner.acquire()?;
+            lease
+                .slot
+                .as_mut()
+                .expect("lease always holds a slot")
+                .conn
+                .execute_id(sql, bind)
+        })
+        .map_err(crate::to_py)
+    }
+
     /// 一条语句跑多组参数，整体一个事务：要么全成，要么全退。
     #[pyo3(signature = (sql, many))]
     fn execute_many(&self, py: Python<'_>, sql: &str, many: &Bound<'_, PyAny>) -> PyResult<usize> {
@@ -561,6 +587,18 @@ impl Transaction {
     ) -> PyResult<usize> {
         let bind = crate::bind::from_py(params).map_err(crate::to_py)?;
         self.run(py, move |conn| conn.execute(sql, bind))
+    }
+
+    /// 事务里执行一条 INSERT，返回 ``(影响行数, 自增主键)``。
+    #[pyo3(signature = (sql, params=None))]
+    fn execute_id(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(usize, Option<i64>)> {
+        let bind = crate::bind::from_py(params).map_err(crate::to_py)?;
+        self.run(py, move |conn| conn.execute_id(sql, bind))
     }
 
     /// 同一条语句跑多组参数，返回影响行数之和。仍在同一个事务里，不算嵌套。
