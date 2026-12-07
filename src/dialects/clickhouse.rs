@@ -259,6 +259,20 @@ impl Conn for ChConn {
         self.post("SELECT 1 FORMAT JSONEachRow", &[])?;
         Ok(())
     }
+
+    fn execute(&mut self, _sql: &str, _bind: Bind) -> Result<usize> {
+        Err(CoreError(
+            "clickhouse: 写入只认 INSERT ... VALUES 的批量体，快通道暂不提供；\
+             写入请走 pbatis 的 session，或直接用 query_json 发 DDL/INSERT"
+                .into(),
+        ))
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        Err(CoreError(
+            "clickhouse 没有事务（HTTP 接口也无会话状态），不要在这里开事务".into(),
+        ))
+    }
 }
 
 fn trim_cr(mut line: &[u8]) -> &[u8] {

@@ -70,6 +70,27 @@ fn query_count(
     .map_err(to_py)
 }
 
+/// 单次写（不经过池）：执行一条写语句，返回影响行数。
+#[pyfunction]
+#[pyo3(signature = (dsn, sql, params=None))]
+fn execute(
+    py: Python<'_>,
+    dsn: &str,
+    sql: &str,
+    params: Option<&Bound<'_, PyAny>>,
+) -> PyResult<usize> {
+    let bind = bind::from_py(params).map_err(to_py)?;
+    let dsn = dialect::normalize_dsn(dsn);
+    let dial = dialect::for_dsn(&dsn).map_err(to_py)?;
+    let dsn_owned = dsn.clone();
+    let sql_owned = sql.to_string();
+    py.allow_threads(move || {
+        let mut conn = dial.open(&dsn_owned, false)?;
+        conn.execute(&sql_owned, bind)
+    })
+    .map_err(to_py)
+}
+
 /// 已编译进来的方言列表；第二个布尔值是“本方言可用”。
 #[pyfunction]
 #[pyo3(name = "dialects")]
@@ -86,12 +107,14 @@ fn dialect_list(py: Python<'_>) -> PyResult<Py<PyList>> {
 
 #[pymodule]
 fn pbatis_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("__protocol__", 1)?;
+    m.add("__protocol__", 2)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("__sqlite_version__", rusqlite::version())?;
     m.add_class::<pool::Pool>()?;
+    m.add_class::<pool::Transaction>()?;
     m.add_function(wrap_pyfunction!(query_json, m)?)?;
     m.add_function(wrap_pyfunction!(query_count, m)?)?;
+    m.add_function(wrap_pyfunction!(execute, m)?)?;
     m.add_function(wrap_pyfunction!(dialect_list, m)?)?;
     Ok(())
 }

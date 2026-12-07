@@ -51,6 +51,39 @@ pub trait Conn: Send {
     /// 在这条连接上执行查询并按 `fmt` 序列化。
     fn query_json(&mut self, sql: &str, bind: Bind, fmt: Fmt) -> Result<QueryOut>;
 
+    /// 执行一条写语句，返回影响行数。DDL 返回 0。
+    ///
+    /// 默认实现报错：不是每个方言都能写（ClickHouse 的 HTTP 接口没有会话状态）。
+    fn execute(&mut self, _sql: &str, _bind: Bind) -> Result<usize> {
+        Err(crate::error::CoreError(
+            "这个方言的快通道不支持写入".to_string(),
+        ))
+    }
+
+    /// 开事务。已经有事务在跑就报错。
+    fn begin(&mut self) -> Result<()> {
+        Err(crate::error::CoreError(
+            "这个方言的快通道不支持事务".to_string(),
+        ))
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        Err(crate::error::CoreError(
+            "这个方言的快通道不支持事务".to_string(),
+        ))
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        Err(crate::error::CoreError(
+            "这个方言的快通道不支持事务".to_string(),
+        ))
+    }
+
+    /// 当前是否在事务里。收尾时用来决定要不要回滚。
+    fn in_transaction(&self) -> bool {
+        false
+    }
+
     /// 健康检查：连接已死（服务端断开、文件被换掉等）返回 Err。
     fn ping(&mut self) -> Result<()>;
 }

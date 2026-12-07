@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.0] - 2026-12-07
+
+### Added
+- **写入**：`Pool.execute(sql, params)` 返回影响行数；`Pool.execute_many(sql, many)` 一条语句跑多组参数，整批一个事务，失败全回滚；`pbatis_core.execute(dsn, sql, params)` 供不开池的单次写。SQLite / PostgreSQL / MySQL 三种方言都实现了，ClickHouse 明确报错。
+- **事务**：`Pool.transaction()` 借一条连接开事务，返回可 `with` 的 `Transaction`（`execute` / `execute_many` / `query_json` / `query_count` / `commit` / `rollback` / `active`）。`with` 正常退出提交、抛异常回滚；对象析构时若事务还开着会自动回滚，连接不会带着半截事务回池。
+- `Pool(dsn, readonly=False)` 建读写池；只读池上调用 `execute` / `transaction` 直接报「只读」而不是把驱动错误透出来。
+- SQLite 连接加 `busy_timeout=5s`：多连接同时读写同一个文件时先等一会儿，别直接 `SQLITE_BUSY`。
+- `__protocol__` 抬到 2。
+
+### Notes
+- 事务的连接在 `Mutex` 里，`Transaction` 可跨线程传递（pyclass 需要 `Sync`）。
+- 测试：新增 `tests/test_write.py`（14 例，含 sqlite/pg/mysql 的提交与回滚、drop 回滚、只读拒绝），全量 **75 passed**（sqlite + postgres + mysql + clickhouse）。
+
 ## [0.7.0] - 2026-12-06
 
 ### Removed

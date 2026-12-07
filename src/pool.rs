@@ -1,8 +1,9 @@
-//! 只读连接池。
+//! 连接池：默认只读池，也可以建成读写池。
 //!
 //! 三条约定：
 //!
-//! * 池里只有只读连接，写路径永不经过这里（写仍归 pbatis 的 DBAPI 连接）；
+//! * 只读池只发查询；写要用 `Pool(readonly=False)`，并且同一 dsn 会另建一只池，
+//!   读写不互相挤占；
 //! * 等连接时释放 GIL —— 由调用方在 `allow_threads` 里调 `Inner::query`；
 //! * fork 之后子进程必须重来：`reset_after_fork` 丢掉继承来的连接、把代数 +1，
 //!   之后归还的旧连接因代数不符被直接关闭。
@@ -95,7 +96,7 @@ impl Inner {
         false
     }
 
-    fn acquire(&self) -> Result<Lease<'_>> {
+    fn acquire(self: &Arc<Self>) -> Result<Lease> {
         let deadline = Instant::now() + self.acquire_timeout;
         let mut st = self.state.lock().unwrap();
         loop {
@@ -113,7 +114,7 @@ impl Inner {
                 }
                 st.reused += 1;
                 return Ok(Lease {
-                    pool: self,
+                    pool: self.clone(),
                     slot: Some(slot),
                 });
             }
@@ -129,7 +130,7 @@ impl Inner {
                     Ok(conn) => {
                         st.opened += 1;
                         return Ok(Lease {
-                            pool: self,
+                            pool: self.clone(),
                             slot: Some(Slot {
                                 conn,
                                 created: Instant::now(),
@@ -175,7 +176,7 @@ impl Inner {
         }
     }
 
-    pub fn query(&self, sql: &str, bind: Bind, fmt: Fmt) -> Result<QueryOut> {
+    pub fn query(self: &Arc<Self>, sql: &str, bind: Bind, fmt: Fmt) -> Result<QueryOut> {
         let mut lease = self.acquire()?;
         lease
             .slot
@@ -183,6 +184,41 @@ impl Inner {
             .expect("lease always holds a slot")
             .conn
             .query_json(sql, bind, fmt)
+    }
+
+    /// 单条写语句，影响行数。
+    pub fn execute(self: &Arc<Self>, sql: &str, bind: Bind) -> Result<usize> {
+        if self.readonly {
+            return Err(CoreError(
+                "这个池是只读的；写要用 Pool(dsn, readonly=False)，\
+                 或走 pboot-pbatis 的 db.execute（它自己挑读写池）"
+                    .to_string(),
+            ));
+        }
+        let mut lease = self.acquire()?;
+        lease
+            .slot
+            .as_mut()
+            .expect("lease always holds a slot")
+            .conn
+            .execute(sql, bind)
+    }
+
+    /// 借一条连接并开事务；连接由返回的 lease 独占，直到事务结束才还池。
+    pub fn begin(self: &Arc<Self>) -> Result<Lease> {
+        if self.readonly {
+            return Err(CoreError(
+                "这个池是只读的，开不了事务；请用 Pool(dsn, readonly=False)".to_string(),
+            ));
+        }
+        let mut lease = self.acquire()?;
+        lease
+            .slot
+            .as_mut()
+            .expect("lease always holds a slot")
+            .conn
+            .begin()?;
+        Ok(lease)
     }
 
     fn close(&self) {
@@ -220,14 +256,24 @@ impl Inner {
     }
 }
 
-struct Lease<'a> {
-    pool: &'a Inner,
+/// 借出的一条连接。归还时若还开着事务，先回滚再还——池里不能留半截事务。
+struct Lease {
+    pool: Arc<Inner>,
     slot: Option<Slot>,
 }
 
-impl Drop for Lease<'_> {
+impl Lease {
+    fn conn(&mut self) -> Option<&mut (dyn Conn + 'static)> {
+        self.slot.as_mut().map(|s| s.conn.as_mut())
+    }
+}
+
+impl Drop for Lease {
     fn drop(&mut self) {
         if let Some(mut slot) = self.slot.take() {
+            if slot.conn.in_transaction() {
+                let _ = slot.conn.rollback();
+            }
             let mut st = self.pool.state.lock().unwrap();
             let keep = !st.closed && slot.generation == st.generation;
             if keep {
@@ -349,6 +395,57 @@ impl Pool {
             .map_err(crate::to_py)
     }
 
+    /// 执行一条写语句，返回影响行数（DDL 给 0）。池必须是读写池。
+    #[pyo3(signature = (sql, params=None))]
+    fn execute(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        let bind = crate::bind::from_py(params).map_err(crate::to_py)?;
+        py.allow_threads(|| self.inner.execute(sql, bind))
+            .map_err(crate::to_py)
+    }
+
+    /// 一条语句跑多组参数，整体一个事务：要么全成，要么全退。
+    #[pyo3(signature = (sql, many))]
+    fn execute_many(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        many: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let binds = many_from_py(many).map_err(crate::to_py)?;
+        py.allow_threads(|| {
+            let mut lease = self.inner.begin()?;
+            let conn = lease.conn().expect("lease always holds a slot");
+            let mut n = 0usize;
+            for bind in binds {
+                match conn.execute(sql, bind) {
+                    Ok(c) => n += c,
+                    Err(e) => {
+                        let _ = conn.rollback();
+                        return Err(e);
+                    }
+                }
+            }
+            conn.commit()?;
+            Ok::<_, CoreError>(n)
+        })
+        .map_err(crate::to_py)
+    }
+
+    /// 借一条连接开事务，返回可 `with` 的事务对象。
+    fn transaction(&self, py: Python<'_>) -> PyResult<Transaction> {
+        let lease = py
+            .allow_threads(|| self.inner.begin())
+            .map_err(crate::to_py)?;
+        Ok(Transaction {
+            lease: Mutex::new(Some(lease)),
+        })
+    }
+
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         for (k, v) in self.inner.stats() {
@@ -373,5 +470,158 @@ impl Pool {
             "<pbatis_core.Pool dsn={:?} size={} max_size={}>",
             self.inner.dsn, st[0].1 as usize, self.inner.max_size
         )
+    }
+}
+fn many_from_py(many: &Bound<'_, PyAny>) -> Result<Vec<Bind>> {
+    let iter = many
+        .try_iter()
+        .map_err(|_| CoreError("many 要是可迭代的参数序列，例如 [(1, 'a'), (2, 'b')]".into()))?;
+    let mut out = Vec::new();
+    for item in iter {
+        let item = item.map_err(|e| CoreError(e.to_string()))?;
+        out.push(crate::bind::from_py(Some(&item))?);
+    }
+    Ok(out)
+}
+
+/// 一次事务：独占一条池连接，commit/rollback 之后连接还池。
+///
+/// 忘了收尾也不要紧：对象析构时若事务还开着，先回滚再还池。
+/// 连接包在 `Mutex` 里，所以这个对象可以跨线程传递（pyclass 要求 `Sync`）。
+#[pyclass(module = "pbatis_core")]
+pub struct Transaction {
+    lease: Mutex<Option<Lease>>,
+}
+
+impl Transaction {
+    /// 加锁取出连接，在释放 GIL 的情况下跑一段。
+    fn run<R: Send>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut (dyn Conn + 'static)) -> Result<R> + Send,
+    ) -> PyResult<R> {
+        let mut guard = self.lease.lock().unwrap();
+        let conn = guard
+            .as_mut()
+            .and_then(|l| l.conn())
+            .ok_or_else(|| {
+                pyo3::exceptions::PyRuntimeError::new_err("transaction already finished")
+            })?;
+        py.allow_threads(|| f(conn)).map_err(crate::to_py)
+    }
+
+    fn finish(&self, py: Python<'_>, commit: bool) -> PyResult<()> {
+        let mut guard = self.lease.lock().unwrap();
+        let Some(mut lease) = guard.take() else {
+            return Ok(());
+        };
+        // 先把连接取出来再发 COMMIT：即使 COMMIT 失败，这条连接也不回池
+        // （Lease 的析构会再尽力回滚一次）。
+        let step = match lease.conn() {
+            Some(conn) => {
+                py.allow_threads(|| if commit { conn.commit() } else { conn.rollback() })
+            }
+            None => Ok(()),
+        };
+        drop(lease);
+        step.map_err(crate::to_py)
+    }
+}
+
+#[pymethods]
+impl Transaction {
+    #[pyo3(signature = (sql, params=None))]
+    fn execute(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        let bind = crate::bind::from_py(params).map_err(crate::to_py)?;
+        self.run(py, move |conn| conn.execute(sql, bind))
+    }
+
+    /// 同一条语句跑多组参数，返回影响行数之和。仍在同一个事务里，不算嵌套。
+    #[pyo3(signature = (sql, many))]
+    fn execute_many(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        many: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let binds = many_from_py(many).map_err(crate::to_py)?;
+        self.run(py, move |conn| {
+            let mut n = 0usize;
+            for bind in binds {
+                n += conn.execute(sql, bind)?;
+            }
+            Ok(n)
+        })
+    }
+
+    #[pyo3(signature = (sql, params=None, *, fmt="json"))]
+    fn query_json(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        fmt: &str,
+    ) -> PyResult<Py<PyBytes>> {
+        let bind = crate::bind::from_py(params).map_err(crate::to_py)?;
+        let fmt = Fmt::parse(fmt).map_err(crate::to_py)?;
+        let out = self.run(py, move |conn| conn.query_json(sql, bind, fmt))?;
+        Ok(PyBytes::new(py, &out.body).unbind())
+    }
+
+    #[pyo3(signature = (sql, params=None))]
+    fn query_count(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        let bind = crate::bind::from_py(params).map_err(crate::to_py)?;
+        self.run(py, move |conn| conn.query_json(sql, bind, Fmt::Json))
+            .map(|o| o.rows)
+    }
+
+    fn commit(&self, py: Python<'_>) -> PyResult<()> {
+        self.finish(py, true)
+    }
+
+    fn rollback(&self, py: Python<'_>) -> PyResult<()> {
+        self.finish(py, false)
+    }
+
+    #[getter]
+    fn active(&self) -> bool {
+        self.lease.lock().unwrap().is_some()
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        exc_type: Option<&Bound<'_, PyAny>>,
+        _exc: Option<&Bound<'_, PyAny>>,
+        _tb: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        if exc_type.is_some() {
+            let _ = self.finish(py, false);
+        } else {
+            self.finish(py, true)?;
+        }
+        Ok(false)
+    }
+
+    fn __repr__(&self) -> String {
+        if self.active() {
+            "<pbatis_core.Transaction active>".to_string()
+        } else {
+            "<pbatis_core.Transaction finished>".to_string()
+        }
     }
 }

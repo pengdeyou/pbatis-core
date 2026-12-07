@@ -1,0 +1,177 @@
+"""写入与事务：影响行数、整批回滚、事务提交/回滚、忘记收尾也能回滚。
+
+口径：写只用 `Pool(readonly=False)`；只读池和只读连接必须挡住写。
+"""
+
+import json
+import os
+import sqlite3
+
+import pytest
+
+core = pytest.importorskip("pbatis_core")
+
+PG = os.environ.get("PBCORE_PG_DSN")
+MYSQL = os.environ.get("PBCORE_MYSQL_DSN")
+CH = os.environ.get("PBCORE_CH_DSN")
+
+
+@pytest.fixture()
+def db(tmp_path):
+    path = tmp_path / "w.db"
+    con = sqlite3.connect(path)
+    con.execute("create table t (id integer primary key, name text)")
+    con.executemany("insert into t values (?, ?)", [(1, "a"), (2, "b")])
+    con.commit()
+    con.close()
+    return path
+
+
+def dsn(path):
+    return f"sqlite:///{path}"
+
+
+def test_execute_counts_rows(db):
+    pool = core.Pool(dsn(db), readonly=False)
+    assert pool.execute("insert into t (name) values (?)", ["c"]) == 1
+    assert pool.execute("update t set name = 'x'") == 3
+    assert pool.execute("delete from t where id > 1") == 2
+    assert pool.query_count("select * from t") == 1
+    pool.close()
+
+
+def test_execute_ddl_returns_zero(db):
+    pool = core.Pool(dsn(db), readonly=False)
+    assert pool.execute("create table if not exists u (n int)") == 0
+    pool.close()
+
+
+def test_execute_refuses_select(db):
+    """把查询丢给 execute 要报错，别静默当 0 行。"""
+    pool = core.Pool(dsn(db), readonly=False)
+    with pytest.raises(RuntimeError):
+        pool.execute("select * from t")
+    pool.close()
+
+
+def test_execute_many_all_or_nothing(db):
+    pool = core.Pool(dsn(db), readonly=False)
+    with pytest.raises(RuntimeError):
+        pool.execute_many(
+            "insert into t (id, name) values (?, ?)", [(10, "x"), (11, "y"), (1, "dup")]
+        )
+    # 前两条随着失败一起回滚
+    assert pool.query_count("select * from t") == 2
+    pool.close()
+
+
+def test_transaction_commit(db):
+    pool = core.Pool(dsn(db), readonly=False)
+    with pool.transaction() as tx:
+        assert tx.execute("insert into t (name) values (?)", ["tx"]) == 1
+        assert tx.query_count("select * from t") == 3   # 自己没提交的也看得见
+    assert pool.query_count("select * from t") == 3
+    assert not tx.active
+    pool.close()
+
+
+def test_transaction_rollback_by_exception(db):
+    pool = core.Pool(dsn(db), readonly=False)
+    with pytest.raises(ValueError):
+        with pool.transaction() as tx:
+            tx.execute("insert into t (name) values (?)", ["gone"])
+            raise ValueError("boom")
+    assert pool.query_count("select * from t") == 2
+    pool.close()
+
+
+def test_transaction_manual_rollback(db):
+    pool = core.Pool(dsn(db), readonly=False)
+    tx = pool.transaction()
+    tx.execute("insert into t (name) values (?)", ["manual"])
+    assert tx.active
+    tx.rollback()
+    assert not tx.active
+    assert pool.query_count("select * from t") == 2
+    # 收尾之后再用就该报错，而不是悄悄开新事务
+    with pytest.raises(RuntimeError, match="finished"):
+        tx.execute("insert into t (name) values (?)", ["late"])
+    pool.close()
+
+
+def test_transaction_dropped_without_commit_rolls_back(db):
+    """忘了 commit 的常见事故：对象一释放就得回滚，池里不能留半截事务。"""
+    pool = core.Pool(dsn(db), readonly=False)
+    tx = pool.transaction()
+    tx.execute("insert into t (name) values (?)", ["lost"])
+    del tx
+    import gc
+
+    gc.collect()
+    assert pool.query_count("select * from t") == 2
+    pool.close()
+
+
+def test_transaction_returns_connection_to_pool(db):
+    pool = core.Pool(dsn(db), max_size=1, acquire_timeout=2.0, readonly=False)
+    for _ in range(5):
+        with pool.transaction() as tx:
+            tx.query_count("select * from t")
+    st = pool.stats()
+    assert st["size"] == 1 and st["active"] == 0
+    pool.close()
+
+
+def test_readonly_pool_rejects_write(db):
+    pool = core.Pool(dsn(db))
+    with pytest.raises(RuntimeError, match="只读"):
+        pool.execute("delete from t")
+    with pytest.raises(RuntimeError, match="只读"):
+        pool.transaction()
+    pool.close()
+
+
+def test_unpooled_execute(db):
+    """`core.execute` 一次一连接，不开池。"""
+    assert core.execute(dsn(db), "insert into t (name) values (?)", ["raw"]) == 1
+    assert len(json.loads(core.query_json(dsn(db), "select * from t"))) == 3
+
+
+@pytest.mark.skipif(not PG, reason="没配 PBCORE_PG_DSN")
+def test_postgres_write_and_transaction():
+    pool = core.Pool(PG, readonly=False)
+    pool.execute("drop table if exists w_tx")
+    pool.execute("create table w_tx (id serial primary key, name text)")
+    assert pool.execute("insert into w_tx (name) values ($1)", ["a"]) == 1
+    assert pool.execute_many("insert into w_tx (name) values ($1)", [["b"], ["c"]]) == 2
+    with pytest.raises(RuntimeError):
+        with pool.transaction() as tx:
+            tx.execute("insert into w_tx (name) values ($1)", ["d"])
+            raise RuntimeError("rollback me")
+    assert pool.query_count("select * from w_tx") == 3
+    pool.close()
+
+
+@pytest.mark.skipif(not MYSQL, reason="没配 PBCORE_MYSQL_DSN")
+def test_mysql_write_and_transaction():
+    pool = core.Pool(MYSQL, readonly=False)
+    pool.execute("drop table if exists w_tx")
+    pool.execute("create table w_tx (id int auto_increment primary key, name varchar(50))")
+    assert pool.execute("insert into w_tx (name) values (?)", ["a"]) == 1
+    assert pool.execute_many("insert into w_tx (name) values (?)", [["b"], ["c"]]) == 2
+    with pytest.raises(RuntimeError):
+        with pool.transaction() as tx:
+            tx.execute("insert into w_tx (name) values (?)", ["d"])
+            raise RuntimeError("rollback me")
+    assert pool.query_count("select * from w_tx") == 3
+    pool.close()
+
+
+@pytest.mark.skipif(not CH, reason="没配 PBCORE_CH_DSN")
+def test_clickhouse_has_no_transactions():
+    pool = core.Pool(CH, readonly=False)
+    with pytest.raises(RuntimeError, match="事务"):
+        pool.transaction()
+    with pytest.raises(RuntimeError, match="clickhouse"):
+        pool.execute("select 1")
+    pool.close()

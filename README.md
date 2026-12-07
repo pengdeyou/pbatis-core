@@ -152,18 +152,55 @@ raw = json.dumps([dict(zip(cols, r)) for r in rows],
 ```python
 query_json(dsn, sql, params=None, *, fmt="json", readonly=True) -> bytes   # dsn: sqlite:// postgres://
 query_count(dsn, sql, params=None, *, readonly=True) -> int
+execute(dsn, sql, params=None) -> int                                      # 单次写，开一条连接用完就关
 dialects() -> list[tuple[str, bool]]
 
 Pool(dsn, *, max_size=8, acquire_timeout=5.0, max_lifetime=1800.0,
      idle_timeout=600.0, readonly=True)
 pool.query_json(sql, params=None, *, fmt="json") -> bytes
 pool.query_count(sql, params=None) -> int
+pool.execute(sql, params=None) -> int
+pool.execute_many(sql, many) -> int          # 整批一个事务，失败全回滚
+with pool.transaction() as tx:               # 独占一条连接
+    tx.execute(sql, params=None) -> int
+    tx.execute_many(sql, many) -> int
+    tx.query_json(sql, params=None, *, fmt="json") -> bytes
+    tx.query_count(sql, params=None) -> int
+    tx.commit() / tx.rollback()
 pool.stats() -> dict
 pool.close()
 pool.reset_after_fork()
 ```
 
 `params` 可以是序列（位置参数）或字典（命名参数，仅 SQLite）；`fmt` 取 `"json"` 或 `"ndjson"`（每行一个对象，便于流式落盘）。
+
+## 写与事务
+
+查询走只读池，写要另建一只读写池（`readonly=False`）：两类连接分开，读写不会互相挤占。
+`execute` 返回影响行数，DDL 给 0；把 `select` 丢给 `execute` 会明确报错。
+
+```python
+pool = core.Pool("sqlite:////var/data/app.db", readonly=False, max_size=4)
+pool.execute("create table if not exists todo (id integer primary key, title text)")
+pool.execute("insert into todo (title) values (?)", ["写一条"])
+pool.execute_many("insert into todo (title) values (?)", [["a"], ["b"], ["c"]])
+```
+
+事务借一条连接、结束后才还池；`with` 正常退出提交、抛异常回滚：
+
+```python
+with pool.transaction() as tx:
+    tx.execute("update account set balance = balance - ? where id = ?", [100, 1])
+    tx.execute("update account set balance = balance + ? where id = ?", [100, 2])
+    tx.query_json("select balance from account where id = ?", [1])
+```
+
+几条硬约定：
+
+- 事务里可以写也可以查，看到的是自己未提交的数据；`tx` 收尾后再用直接报错，不会悄悄重开。
+- 忘了 `commit` 也不会污染池：连接归还时若事务还开着，先尽力回滚。
+- 每条连接由 `Mutex` 独占，`transaction()` 出来的对象可以跨线程传，但同一时刻只有一个线程在用它。
+- ClickHouse 没有事务（HTTP 接口也无会话状态），`transaction()` / `execute()` 都会明确报错；写请直接用 `query_json` 发 `INSERT`/DDL。
 
 ## 开发
 

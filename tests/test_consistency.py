@@ -127,6 +127,7 @@ def test_dialects_list():
 
 
 def test_protocol_and_version():
-    assert core.__protocol__ == 1
+    # 2：加了写入（execute/execute_many）与事务（Pool.transaction）
+    assert core.__protocol__ == 2
     assert core.__version__
     assert core.__sqlite_version__.startswith("3.")

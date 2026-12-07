@@ -39,6 +39,9 @@ impl Dialect for Sqlite {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
         };
         let conn = Connection::open_with_flags(Path::new(&path), flags)?;
+        // 多连接同时读写同一个文件时，不加等待会直接 SQLITE_BUSY；
+        // 5 秒是常见的容忍上限，超了仍然是错误，不无限等。
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         Ok(Box::new(SqliteConn { conn }))
     }
 
@@ -76,6 +79,65 @@ impl Conn for SqliteConn {
         self.conn.query_row("select 1", [], |_| Ok(()))?;
         Ok(())
     }
+
+    fn execute(&mut self, sql: &str, bind: Bind) -> Result<usize> {
+        // `Connection::execute` 只接单条写语句：查到行会直接报错，正好把
+        // 「把 select 丢给 execute」这种情况挡在这里。
+        let n = match bind {
+            Bind::None => self.conn.execute(sql, [])?,
+            Bind::Positional(vals) => {
+                self.conn.execute(sql, rusqlite::params_from_iter(vals.iter()))?
+            }
+            Bind::Named(vals) => {
+                let keys = named_keys(&vals);
+                let refs: Vec<(&str, &dyn rusqlite::ToSql)> = keys
+                    .iter()
+                    .zip(vals.iter())
+                    .map(|(k, (_, v))| (k.as_str(), v as &dyn rusqlite::ToSql))
+                    .collect();
+                self.conn.execute(sql, refs.as_slice())?
+            }
+        };
+        Ok(n)
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        if self.conn.is_autocommit() {
+            self.conn.execute_batch("BEGIN")?;
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        if !self.conn.is_autocommit() {
+            self.conn.execute_batch("COMMIT")?;
+        }
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        if !self.conn.is_autocommit() {
+            self.conn.execute_batch("ROLLBACK")?;
+        }
+        Ok(())
+    }
+
+    fn in_transaction(&self) -> bool {
+        !self.conn.is_autocommit()
+    }
+}
+
+/// rusqlite 要求命名参数带前缀，上层的键可能没有 `:`。
+fn named_keys(vals: &[(String, crate::bind::Val)]) -> Vec<String> {
+    vals.iter()
+        .map(|(k, _)| {
+            if k.starts_with(':') || k.starts_with('@') || k.starts_with('$') {
+                k.clone()
+            } else {
+                format!(":{k}")
+            }
+        })
+        .collect()
 }
 
 struct StmtChannel<'c> {

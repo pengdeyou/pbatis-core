@@ -45,7 +45,7 @@ impl Dialect for Mysql {
             // 老 MariaDB / MySQL 5.5 没有这个语句：失败不致命，查询也还是只读的语义。
             let _ = conn.query_drop("SET SESSION TRANSACTION READ ONLY");
         }
-        Ok(Box::new(MyConn { conn }))
+        Ok(Box::new(MyConn { conn, in_tx: false }))
     }
 
     fn query_json(
@@ -63,6 +63,8 @@ impl Dialect for Mysql {
 
 pub struct MyConn {
     conn: My,
+    /// 事务由我们自己发 START TRANSACTION / COMMIT 管，驱动不知道。
+    in_tx: bool,
 }
 
 impl Conn for MyConn {
@@ -130,6 +132,55 @@ impl Conn for MyConn {
 
     fn ping(&mut self) -> Result<()> {
         self.conn.query_drop("select 1").map_err(sql_err)
+    }
+
+    fn execute(&mut self, sql: &str, bind: Bind) -> Result<usize> {
+        match bind {
+            Bind::None => self.conn.exec_drop(sql, ()).map_err(sql_err)?,
+            Bind::Positional(vals) => {
+                let params: Vec<Value> = vals.iter().map(to_value).collect();
+                self.conn
+                    .exec_drop(sql, Params::Positional(params))
+                    .map_err(sql_err)?
+            }
+            Bind::Named(_) => {
+                return Err(CoreError(
+                    "mysql: named params are not supported; use positional ? placeholders".into(),
+                ))
+            }
+        }
+        Ok(self.conn.affected_rows() as usize)
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        if self.in_tx {
+            return Err(CoreError("mysql: 已经有事务在跑，不能嵌套".into()));
+        }
+        self.conn
+            .query_drop("START TRANSACTION")
+            .map_err(sql_err)?;
+        self.in_tx = true;
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        if self.in_tx {
+            self.conn.query_drop("COMMIT").map_err(sql_err)?;
+            self.in_tx = false;
+        }
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        if self.in_tx {
+            self.conn.query_drop("ROLLBACK").map_err(sql_err)?;
+            self.in_tx = false;
+        }
+        Ok(())
+    }
+
+    fn in_transaction(&self) -> bool {
+        self.in_tx
     }
 }
 

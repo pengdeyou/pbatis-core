@@ -47,7 +47,10 @@ impl Dialect for Pg {
             cfg.options("-c default_transaction_read_only=on");
         }
         let client = cfg.connect(NoTls).map_err(pg_err)?;
-        Ok(Box::new(PgConn { client }))
+        Ok(Box::new(PgConn {
+            client,
+            in_tx: false,
+        }))
     }
 
     fn query_json(
@@ -65,6 +68,8 @@ impl Dialect for Pg {
 
 pub struct PgConn {
     client: Client,
+    /// 事务由我们自己发 BEGIN/COMMIT 管，驱动不知道，得在这儿记账。
+    in_tx: bool,
 }
 
 impl Conn for PgConn {
@@ -118,6 +123,52 @@ impl Conn for PgConn {
 
     fn ping(&mut self) -> Result<()> {
         self.client.simple_query("").map(|_| ()).map_err(pg_err)
+    }
+
+    fn execute(&mut self, sql: &str, bind: Bind) -> Result<usize> {
+        let params: Vec<PgParam> = match bind {
+            Bind::None => Vec::new(),
+            Bind::Positional(vals) => vals.into_iter().map(PgParam).collect(),
+            Bind::Named(_) => {
+                return Err(CoreError(
+                    "postgres 只支持位置参数（$1, $2 …），请用 list/tuple 传参".into(),
+                ))
+            }
+        };
+        let stmt = self.client.prepare(sql).map_err(pg_err)?;
+        let refs: Vec<&(dyn ToSql + Sync)> =
+            params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+        let n = self.client.execute(&stmt, &refs).map_err(pg_err)?;
+        Ok(n as usize)
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        if self.in_tx {
+            return Err(CoreError("postgres: 已经有事务在跑，不能嵌套".into()));
+        }
+        self.client.batch_execute("BEGIN").map_err(pg_err)?;
+        self.in_tx = true;
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        if self.in_tx {
+            self.client.batch_execute("COMMIT").map_err(pg_err)?;
+            self.in_tx = false;
+        }
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        if self.in_tx {
+            self.client.batch_execute("ROLLBACK").map_err(pg_err)?;
+            self.in_tx = false;
+        }
+        Ok(())
+    }
+
+    fn in_transaction(&self) -> bool {
+        self.in_tx
     }
 }
 
