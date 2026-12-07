@@ -135,3 +135,69 @@ def test_big_result():
     rows = json.loads(raw)
     assert len(rows) == 20000
     assert rows[-1] == {"id": 19999, "s": "19999"}
+
+@CH
+def test_arrow_raw_stream():
+    """服务端自己出 Arrow，客户端零解析——先确认字节就是 IPC stream。"""
+    raw = core.query_arrow(DSN, f"select id,name,score,tag from {TABLE} order by id")
+    assert raw[:4] == b"\xff\xff\xff\xff"      # continuation + schema message
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.ipc as ipc
+
+    table = ipc.open_stream(pa.py_buffer(raw)).read_all()
+    assert table.num_rows == 3
+    assert table.to_pylist()[0]["name"] == "甲"
+    assert table.to_pylist()[1]["tag"] is None
+
+
+@CH
+def test_arrow_types():
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.ipc as ipc
+
+    raw = core.query_arrow(DSN, f"select id,name,score,tag,ts from {TABLE} order by id")
+    table = ipc.open_stream(pa.py_buffer(raw)).read_all()
+    t = table.schema.field("id").type
+    assert pa.types.is_unsigned_integer(t) or pa.types.is_integer(t)
+    assert pa.types.is_string(table.schema.field("name").type)
+    assert pa.types.is_floating(table.schema.field("score").type)
+    # ClickHouse 自己把 DateTime 映射成 uint32 秒，不给 timestamp 语义
+    assert table.schema.field("ts").type in (pa.uint32(), pa.timestamp("s"))
+    assert table.column("score").to_pylist() == [1.5, 2.25, 0.1]
+
+
+@CH
+def test_arrow_no_limit_and_pool():
+    """没有 limit 的大结果集也能直出，池化路径同样走通。"""
+    pool = core.Pool(DSN, max_size=1)
+    try:
+        raw = pool.query_arrow(
+            "select number as id from system.numbers limit 50000"
+        )
+    finally:
+        pool.close()
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.ipc as ipc
+
+    assert ipc.open_stream(pa.py_buffer(raw)).read_all().num_rows == 50000
+
+
+@CH
+def test_arrow_rejects_own_format():
+    with pytest.raises(Exception) as e:
+        core.query_arrow(DSN, f"select id from {TABLE} FORMAT JSONEachRow")
+    assert "FORMAT" in str(e.value)
+
+
+@CH
+def test_arrow_named_param():
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.ipc as ipc
+
+    raw = core.query_arrow(
+        DSN,
+        f"select id,name from {TABLE} where id = {{id:UInt64}}",
+        params={"id": 2},
+    )
+    rows = ipc.open_stream(pa.py_buffer(raw)).read_all().to_pylist()
+    assert rows == [{"id": 2, "name": "乙"}]

@@ -22,7 +22,7 @@ impl Dialect for ClickHouse {
     fn caps(&self) -> Caps {
         Caps {
             server_json: true,
-            arrow: false,
+            arrow: true,
             // 服务端参数是 `{name:Type}` 形式，落在这里算“命名参数”
             named_params: true,
             embedded: false,
@@ -43,6 +43,17 @@ impl Dialect for ClickHouse {
     ) -> Result<QueryOut> {
         let mut conn = ChConn::new(dsn, readonly)?;
         conn.query_json(sql, bind, fmt)
+    }
+
+    fn query_arrow(
+        &self,
+        dsn: &str,
+        sql: &str,
+        bind: Bind,
+        readonly: bool,
+    ) -> Result<QueryOut> {
+        let mut conn = ChConn::new(dsn, readonly)?;
+        conn.query_arrow(sql, bind)
     }
 }
 
@@ -139,6 +150,15 @@ impl ChConn {
     }
 
     fn post(&self, sql: &str, extra: &[(String, String)]) -> Result<Vec<u8>> {
+        self.post_meta(sql, extra).map(|(body, _)| body)
+    }
+
+    /// 同 `post`，另外把 `X-ClickHouse-Summary` 带回来（Arrow 出口用它拿行数）。
+    fn post_meta(
+        &self,
+        sql: &str,
+        extra: &[(String, String)],
+    ) -> Result<(Vec<u8>, Option<String>)> {
         let url = self.target.url(extra);
         let mut req = self.agent.post(&url);
         if let Some(auth) = &self.target.auth {
@@ -154,11 +174,12 @@ impl ChConn {
             }
             other => CoreError(format!("clickhouse: {other}")),
         })?;
+        let summary = resp.header("X-ClickHouse-Summary").map(str::to_string);
         let mut body = Vec::new();
         resp.into_reader()
             .read_to_end(&mut body)
             .map_err(|e| CoreError(format!("clickhouse read: {e}")))?;
-        Ok(body)
+        Ok((body, summary))
     }
 }
 
@@ -252,6 +273,48 @@ impl Conn for ChConn {
                 Ok(QueryOut { body: out, rows })
             }
         }
+    }
+
+    fn query_arrow(&mut self, sql: &str, bind: Bind) -> Result<QueryOut> {
+        if has_format(sql) {
+            return Err(CoreError(
+                "clickhouse 的 Arrow 出口自己补 FORMAT ArrowStream，\
+                 请不要在 SQL 里写 FORMAT（要自定义格式请用 query_json）"
+                    .into(),
+            ));
+        }
+        let extra = match bind {
+            Bind::None => Vec::new(),
+            Bind::Positional(_) => {
+                return Err(CoreError(
+                    "clickhouse 用服务端参数 `{name:Type}` 传值，不支持位置参数；\
+                     例如 `select * from t where id = {id:UInt64}` 配 params={\"id\": 1}"
+                        .into(),
+                ))
+            }
+            Bind::Named(map) => {
+                let mut v = Vec::with_capacity(map.len());
+                for (k, val) in map {
+                    v.push((format!("param_{k}"), param_text(&val)));
+                }
+                v
+            }
+        };
+        if !returns_rows(sql) {
+            return Err(CoreError(
+                "这条语句不会返回结果集，Arrow 出口没有东西可给".into(),
+            ));
+        }
+        // 服务端自己序列化成 Arrow IPC stream，这边一个字节都不解析
+        let sql = format!("{} FORMAT ArrowStream", sql.trim_end_matches(';').trim_end());
+        let (body, summary) = self.post_meta(&sql, &extra)?;
+        let rows = summary
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| v.get("read_rows").and_then(|x| x.as_str().map(str::to_string)))
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        Ok(QueryOut { body, rows })
     }
 
     fn ping(&mut self) -> Result<()> {

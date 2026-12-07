@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.9.2] - 2026-12-07
+
+### Added
+- **Arrow 扩到 ClickHouse**：这条路不解析任何数据——SQL 尾部补 `FORMAT ArrowStream`，
+  让 ClickHouse 自己把结果序列化成 Arrow IPC stream，Rust 侧把响应体原样交出去。
+  代价只有一次 HTTP，省掉了 JSONEachRow 的字符串化与反解析。
+- `QueryOut.rows` 从 `X-ClickHouse-Summary` 头的 `read_rows` 取，不解包 body 也能给出
+  真实行数。
+
+### Notes
+- SQL 里自己写了 `FORMAT` 会直接报错（Arrow 出口需要自己决定格式）；要自定义格式请走
+  `query_json`。
+- ClickHouse 的 `DateTime` 在它自己的 Arrow 输出里是 `uint32` 秒，没有 timestamp 语义，
+  这是服务端的选择，客户端不做转换。
+- 到 0.9.2 为止 Arrow 覆盖 sqlite / postgres / mysql / clickhouse 四个方言。
+
 ## [0.9.1] - 2026-12-07
 
 ### Added
@@ -11,8 +27,7 @@
   0/1 或文本。
 
 ### Notes
-- ClickHouse 仍是 JSON 直通（服务端 `FORMAT JSONEachRow`），没有 Arrow：要从 JSON
-  文本反推列类型，收益抵不过成本。
+- ClickHouse 当时仍是 JSON 直通，没有 Arrow（0.9.2 用服务端 `FORMAT ArrowStream` 补上了）。
 
 ## [0.9.0] - 2026-12-07
 

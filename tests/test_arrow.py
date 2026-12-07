@@ -60,7 +60,7 @@ def test_supports_arrow_per_dialect():
     assert pbatis_core.supports_arrow("sqlite:///tmp/x.db") is True
     assert pbatis_core.supports_arrow("postgresql://u:p@localhost/db") is True
     assert pbatis_core.supports_arrow("mysql://u:p@localhost/db") is True
-    assert pbatis_core.supports_arrow("clickhouse://localhost:8123/db") is False
+    assert pbatis_core.supports_arrow("clickhouse://localhost:8123/db") is True
 
 
 def test_arrow_decimal_like_text_stays_text(tmp_path):
