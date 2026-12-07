@@ -32,7 +32,9 @@ pub fn from_py(params: Option<&pyo3::Bound<'_, pyo3::PyAny>>) -> Result<Bind> {
     use pyo3::prelude::*;
     use pyo3::types::{PyDict, PyList, PyTuple};
 
-    let Some(obj) = params else { return Ok(Bind::None) };
+    let Some(obj) = params else {
+        return Ok(Bind::None);
+    };
     if obj.is_none() {
         return Ok(Bind::None);
     }
@@ -87,7 +89,10 @@ pub fn value_from_py(v: &pyo3::Bound<'_, pyo3::PyAny>) -> Result<Val> {
     }
     Err(CoreError(format!(
         "unsupported param type: {}",
-        v.get_type().name().map(|n| n.to_string()).unwrap_or_default()
+        v.get_type()
+            .name()
+            .map(|n| n.to_string())
+            .unwrap_or_default()
     )))
 }
 

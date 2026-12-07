@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.9.1] - 2026-12-07
+
+### Added
+- **Arrow 扩到 PostgreSQL / MySQL**：`query_arrow` 不再只有 SQLite。三个方言共用
+  同一套 `Cell → Val` 映射（`arrow_out::from_cell`），十进制（numeric / DECIMAL）
+  落成字符串而不是 f64，避免悄悄丢精度。
+- `pbatis_core.supports_arrow(dsn)`：只查方言能力位、不连库，给上层做能力探测用。
+- `Val::Bool` / `Arrow Boolean`：PostgreSQL 的 `bool` 列现在出真正的布尔列，不再是
+  0/1 或文本。
+
+### Notes
+- ClickHouse 仍是 JSON 直通（服务端 `FORMAT JSONEachRow`），没有 Arrow：要从 JSON
+  文本反推列类型，收益抵不过成本。
+
 ## [0.9.0] - 2026-12-07
 
 ### Added

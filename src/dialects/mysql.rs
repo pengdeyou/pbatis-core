@@ -15,6 +15,7 @@ use mysql::consts::ColumnType;
 use mysql::prelude::Queryable;
 use mysql::{Conn as My, Opts, OptsBuilder, Params, Value};
 
+use crate::arrow_out;
 use crate::bind::{Bind, Val};
 use crate::cell::Cell;
 use crate::dialect::{Caps, Conn, Dialect, Fmt, QueryOut};
@@ -33,7 +34,7 @@ impl Dialect for Mysql {
     fn caps(&self) -> Caps {
         Caps {
             server_json: false,
-            arrow: false,
+            arrow: true,
             named_params: false,
             embedded: false,
         }
@@ -58,6 +59,11 @@ impl Dialect for Mysql {
     ) -> Result<QueryOut> {
         let mut conn = self.open(dsn, readonly)?;
         conn.query_json(sql, bind, fmt)
+    }
+
+    fn query_arrow(&self, dsn: &str, sql: &str, bind: Bind, readonly: bool) -> Result<QueryOut> {
+        let mut conn = self.open(dsn, readonly)?;
+        conn.query_arrow(sql, bind)
     }
 }
 
@@ -124,10 +130,52 @@ impl Conn for MyConn {
         if fmt == Fmt::Json {
             json::end(&mut out);
         }
-        Ok(QueryOut {
-            body: out,
-            rows: n,
-        })
+        Ok(QueryOut { body: out, rows: n })
+    }
+
+    fn query_arrow(&mut self, sql: &str, bind: Bind) -> Result<QueryOut> {
+        let mut res = match bind {
+            Bind::None => self.conn.exec_iter(sql, ()).map_err(sql_err)?,
+            Bind::Positional(vals) => {
+                let params: Vec<Value> = vals.iter().map(to_value).collect();
+                self.conn
+                    .exec_iter(sql, Params::Positional(params))
+                    .map_err(sql_err)?
+            }
+            Bind::Named(_) => {
+                return Err(CoreError(
+                    "mysql: named params are not supported; use positional ? placeholders".into(),
+                ))
+            }
+        };
+
+        let (names, types) = {
+            let cols = res.columns();
+            let cols: &[mysql::Column] = cols.as_ref();
+            (
+                cols.iter()
+                    .map(|c| c.name_str().to_string())
+                    .collect::<Vec<_>>(),
+                cols.iter().map(|c| c.column_type()).collect::<Vec<_>>(),
+            )
+        };
+        let ncols = names.len();
+        let mut cols: Vec<Vec<arrow_out::Val>> = vec![Vec::new(); ncols];
+        let mut num = String::new();
+        let mut n = 0usize;
+
+        for row in res.by_ref() {
+            let row = row.map_err(sql_err)?;
+            let vals: Vec<Value> = row.unwrap();
+            for (i, v) in vals.iter().enumerate() {
+                let cell = map_cell(v, types.get(i).copied(), &mut num, i)?;
+                cols[i].push(arrow_out::from_cell(cell));
+            }
+            n += 1;
+        }
+
+        let body = arrow_out::write_stream(&names, &cols)?;
+        Ok(QueryOut { body, rows: n })
     }
 
     fn ping(&mut self) -> Result<()> {
@@ -156,9 +204,7 @@ impl Conn for MyConn {
         if self.in_tx {
             return Err(CoreError("mysql: 已经有事务在跑，不能嵌套".into()));
         }
-        self.conn
-            .query_drop("START TRANSACTION")
-            .map_err(sql_err)?;
+        self.conn.query_drop("START TRANSACTION").map_err(sql_err)?;
         self.in_tx = true;
         Ok(())
     }
@@ -326,8 +372,7 @@ fn opts_from_dsn(dsn: &str) -> Result<Opts> {
         match inner.split_once(']') {
             Some((h, tail)) => (
                 h.to_string(),
-                tail.strip_prefix(':')
-                    .and_then(|p| p.parse::<u16>().ok()),
+                tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
             ),
             None => (hostport.to_string(), None),
         }

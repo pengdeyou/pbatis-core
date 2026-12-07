@@ -53,3 +53,26 @@ def test_arrow_params_and_empty(tmp_path):
         _db(tmp_path), "select id from t where id > ?", [10]
     )
     assert raw[:4] == b"\xff\xff\xff\xff"
+
+
+def test_supports_arrow_per_dialect():
+    """能力位只回答「这个方言接没接」，不连库。"""
+    assert pbatis_core.supports_arrow("sqlite:///tmp/x.db") is True
+    assert pbatis_core.supports_arrow("postgresql://u:p@localhost/db") is True
+    assert pbatis_core.supports_arrow("mysql://u:p@localhost/db") is True
+    assert pbatis_core.supports_arrow("clickhouse://localhost:8123/db") is False
+
+
+def test_arrow_decimal_like_text_stays_text(tmp_path):
+    """SQLite 的 numeric 落成实数；文本列不会因为看起来像数字被转走。"""
+    if pa is None:
+        pytest.skip("pyarrow 未安装")
+    path = tmp_path / "b.db"
+    con = sqlite3.connect(path)
+    con.execute("create table t (code text)")
+    con.execute("insert into t values ('00123')")
+    con.commit()
+    con.close()
+    raw = pbatis_core.query_arrow(f"sqlite:///{path}", "select code from t")
+    table = ipc.open_stream(pa.py_buffer(raw)).read_all()
+    assert table.column("code").to_pylist() == ["00123"]

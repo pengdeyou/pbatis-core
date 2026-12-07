@@ -147,3 +147,36 @@ def test_large_result(seeded):
     rows = json.loads(raw)
     assert len(rows) == 20000
     assert rows[-1] == {"id": 20000, "name": "n20000"}
+
+def test_arrow_types(seeded):
+    """Arrow 出口在 PG 上：类型、NULL 与 JSON 列都要对得上 JSON 那条路。"""
+    pa = pytest.importorskip("pyarrow")
+    ipc = pytest.importorskip("pyarrow.ipc")
+    raw = core.query_arrow(
+        seeded, "select i4, f8, b, s, n, ts from t_types order by id"
+    )
+    table = ipc.open_stream(pa.py_buffer(raw)).read_all()
+    assert table.num_rows == 1
+    schema = dict(zip(table.column_names, table.schema.types, strict=True))
+    assert schema["i4"] == pa.int64()
+    assert schema["f8"] == pa.float64()
+    assert schema["b"] == pa.bool_()
+    assert schema["s"] == pa.string()
+    # numeric(20,4) 落成字符串：转 f64 会丢精度
+    assert schema["n"] == pa.string()
+    assert table.column("b").to_pylist() == [True]
+    assert table.column("n").to_pylist() == ["1234567890123.4567"]
+    assert table.column("s").to_pylist() == ["中文😀"]
+
+
+def test_arrow_matches_json(seeded):
+    pa = pytest.importorskip("pyarrow")
+    ipc = pytest.importorskip("pyarrow.ipc")
+    sql = "select i2, i8, f4 from t_types order by id"
+    table = ipc.open_stream(
+        pa.py_buffer(core.query_arrow(seeded, sql))
+    ).read_all()
+    row = json.loads(core.query_json(seeded, sql), parse_float=Decimal)[0]
+    assert table.to_pylist()[0]["i2"] == row["i2"]
+    assert table.to_pylist()[0]["i8"] == row["i8"]
+    assert float(table.to_pylist()[0]["f4"]) == float(row["f4"])

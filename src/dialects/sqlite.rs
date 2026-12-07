@@ -58,13 +58,7 @@ impl Dialect for Sqlite {
         conn.query_json(sql, bind, fmt)
     }
 
-    fn query_arrow(
-        &self,
-        dsn: &str,
-        sql: &str,
-        bind: Bind,
-        readonly: bool,
-    ) -> Result<QueryOut> {
+    fn query_arrow(&self, dsn: &str, sql: &str, bind: Bind, readonly: bool) -> Result<QueryOut> {
         let mut conn = self.open(dsn, readonly)?;
         conn.query_arrow(sql, bind)
     }
@@ -89,8 +83,7 @@ impl Conn for SqliteConn {
 
     fn query_arrow(&mut self, sql: &str, bind: Bind) -> Result<QueryOut> {
         let stmt = self.conn.prepare(sql)?;
-        let columns: Vec<String> =
-            stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
         let ncols = columns.len();
         let mut cols: Vec<Vec<Val>> = vec![Vec::new(); ncols];
         let rows = {
@@ -103,11 +96,7 @@ impl Conn for SqliteConn {
                         ValueRef::Real(v) => Val::Float(v),
                         ValueRef::Text(t) => Val::Text(
                             std::str::from_utf8(t)
-                                .map_err(|e| {
-                                    CoreError(format!(
-                                        "column {i} is not utf-8: {e}"
-                                    ))
-                                })?
+                                .map_err(|e| CoreError(format!("column {i} is not utf-8: {e}")))?
                                 .to_string(),
                         ),
                         ValueRef::Blob(b) => Val::Bytes(b.to_vec()),
@@ -148,9 +137,9 @@ impl Conn for SqliteConn {
         // 「把 select 丢给 execute」这种情况挡在这里。
         let n = match bind {
             Bind::None => self.conn.execute(sql, [])?,
-            Bind::Positional(vals) => {
-                self.conn.execute(sql, rusqlite::params_from_iter(vals.iter()))?
-            }
+            Bind::Positional(vals) => self
+                .conn
+                .execute(sql, rusqlite::params_from_iter(vals.iter()))?,
             Bind::Named(vals) => {
                 let keys = named_keys(&vals);
                 let refs: Vec<(&str, &dyn rusqlite::ToSql)> = keys
@@ -220,7 +209,12 @@ impl StmtChannel<'_> {
             json::begin(&mut out);
         }
 
-        let mut emit = |out: &mut Vec<u8>, ib: &mut itoa::Buffer, fb: &mut ryu::Buffer, row: &Row<'_>, idx: usize| -> Result<()> {
+        let emit = |out: &mut Vec<u8>,
+                    ib: &mut itoa::Buffer,
+                    fb: &mut ryu::Buffer,
+                    row: &Row<'_>,
+                    idx: usize|
+         -> Result<()> {
             if fmt == Fmt::NdJson && idx > 0 {
                 out.push(b'\n');
             }
@@ -231,9 +225,10 @@ impl StmtChannel<'_> {
                     ValueRef::Null => Cell::Null,
                     ValueRef::Integer(v) => Cell::Int(v),
                     ValueRef::Real(v) => Cell::Float(v),
-                    ValueRef::Text(t) => Cell::Text(std::str::from_utf8(t).map_err(|e| {
-                        CoreError(format!("column {i} is not utf-8: {e}"))
-                    })?),
+                    ValueRef::Text(t) => Cell::Text(
+                        std::str::from_utf8(t)
+                            .map_err(|e| CoreError(format!("column {i} is not utf-8: {e}")))?,
+                    ),
                     ValueRef::Blob(b) => Cell::Bytes(b),
                 };
                 json::push_cell(out, cell, ib, fb);

@@ -168,3 +168,26 @@ def test_dsn_driver_suffix_and_alias(seeded):
     assert json.loads(core.query_json(alt, "select 1 as a")) == [{"a": 1}]
     alt = DSN.replace("mysql://", "mariadb://", 1)
     assert json.loads(core.query_json(alt, "select 1 as a")) == [{"a": 1}]
+
+def test_arrow_types(seeded):
+    """MySQL 的 Arrow 出口：整数/浮点/十进制/DATETIME 各自落到对的列类型。"""
+    pa = pytest.importorskip("pyarrow")
+    ipc = pytest.importorskip("pyarrow.ipc")
+    raw = core.query_arrow(
+        seeded, "select i4, f8, s, dt from t_types order by id"
+    )
+    table = ipc.open_stream(pa.py_buffer(raw)).read_all()
+    schema = dict(zip(table.column_names, table.schema.types, strict=True))
+    assert schema["i4"] == pa.int64()
+    assert schema["f8"] == pa.float64()
+    assert schema["s"] == pa.string()
+    assert table.num_rows >= 1
+
+
+def test_arrow_decimal_becomes_text(seeded):
+    """DECIMAL 在服务端是十进制文本，Arrow 侧落成字符串，不转 double。"""
+    pa = pytest.importorskip("pyarrow")
+    ipc = pytest.importorskip("pyarrow.ipc")
+    raw = core.query_arrow(seeded, "select n as deci from t_types order by id limit 1")
+    table = ipc.open_stream(pa.py_buffer(raw)).read_all()
+    assert table.schema.field("deci").type == pa.string()

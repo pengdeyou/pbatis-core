@@ -436,12 +436,7 @@ impl Pool {
 
     /// 一条语句跑多组参数，整体一个事务：要么全成，要么全退。
     #[pyo3(signature = (sql, many))]
-    fn execute_many(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        many: &Bound<'_, PyAny>,
-    ) -> PyResult<usize> {
+    fn execute_many(&self, py: Python<'_>, sql: &str, many: &Bound<'_, PyAny>) -> PyResult<usize> {
         let binds = many_from_py(many).map_err(crate::to_py)?;
         py.allow_threads(|| {
             let mut lease = self.inner.begin()?;
@@ -527,12 +522,9 @@ impl Transaction {
         f: impl FnOnce(&mut (dyn Conn + 'static)) -> Result<R> + Send,
     ) -> PyResult<R> {
         let mut guard = self.lease.lock().unwrap();
-        let conn = guard
-            .as_mut()
-            .and_then(|l| l.conn())
-            .ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err("transaction already finished")
-            })?;
+        let conn = guard.as_mut().and_then(|l| l.conn()).ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("transaction already finished")
+        })?;
         py.allow_threads(|| f(conn)).map_err(crate::to_py)
     }
 
@@ -544,9 +536,13 @@ impl Transaction {
         // 先把连接取出来再发 COMMIT：即使 COMMIT 失败，这条连接也不回池
         // （Lease 的析构会再尽力回滚一次）。
         let step = match lease.conn() {
-            Some(conn) => {
-                py.allow_threads(|| if commit { conn.commit() } else { conn.rollback() })
-            }
+            Some(conn) => py.allow_threads(|| {
+                if commit {
+                    conn.commit()
+                } else {
+                    conn.rollback()
+                }
+            }),
             None => Ok(()),
         };
         drop(lease);
@@ -569,12 +565,7 @@ impl Transaction {
 
     /// 同一条语句跑多组参数，返回影响行数之和。仍在同一个事务里，不算嵌套。
     #[pyo3(signature = (sql, many))]
-    fn execute_many(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        many: &Bound<'_, PyAny>,
-    ) -> PyResult<usize> {
+    fn execute_many(&self, py: Python<'_>, sql: &str, many: &Bound<'_, PyAny>) -> PyResult<usize> {
         let binds = many_from_py(many).map_err(crate::to_py)?;
         self.run(py, move |conn| {
             let mut n = 0usize;

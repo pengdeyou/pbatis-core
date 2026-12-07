@@ -55,6 +55,7 @@ pub fn push_cell(buf: &mut Vec<u8>, cell: Cell<'_>, ib: &mut itoa::Buffer, fb: &
         Cell::Bytes(b) => push_b64(buf, b),
         // 十进制已经是合法 JSON 数字，原样写
         Cell::Num(s) => buf.extend_from_slice(s.as_bytes()),
+        Cell::Bool(b) => buf.extend_from_slice(if b { b"true" } else { b"false" }),
     }
 }
 
@@ -87,7 +88,11 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 pub fn b64(data: &[u8]) -> String {
     let mut buf = Vec::with_capacity(data.len() * 4 / 3 + 4);
     push_b64(&mut buf, data);
-    buf[1..buf.len() - 1].to_vec().into_iter().map(|b| b as char).collect()
+    buf[1..buf.len() - 1]
+        .to_vec()
+        .into_iter()
+        .map(|b| b as char)
+        .collect()
 }
 
 /// 写一个 base64 字符串（RFC 4648，带 `=` 填充），不额外引依赖。

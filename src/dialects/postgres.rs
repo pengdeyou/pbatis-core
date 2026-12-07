@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
-use postgres_types::{to_sql_checked, FromSql, IsNull, ToSql, Type};
 use postgres::{Client, Config, NoTls, Row};
 use postgres_types::Kind;
+use postgres_types::{to_sql_checked, FromSql, IsNull, ToSql, Type};
 
+use crate::arrow_out;
 use crate::bind::{Bind, Val};
 use crate::cell::Cell;
 use crate::dialect::{Caps, Conn, Dialect, Fmt, QueryOut};
@@ -30,7 +31,7 @@ impl Dialect for Pg {
         Caps {
             // 服务端能直接吐 JSON，后续可以走 json_agg 直通；当前走自序列化
             server_json: true,
-            arrow: false,
+            arrow: true,
             named_params: false,
             embedded: false,
         }
@@ -64,6 +65,11 @@ impl Dialect for Pg {
         let mut conn = self.open(dsn, readonly)?;
         conn.query_json(sql, bind, fmt)
     }
+
+    fn query_arrow(&self, dsn: &str, sql: &str, bind: Bind, readonly: bool) -> Result<QueryOut> {
+        let mut conn = self.open(dsn, readonly)?;
+        conn.query_arrow(sql, bind)
+    }
 }
 
 pub struct PgConn {
@@ -92,6 +98,7 @@ impl Conn for PgConn {
         let mut out: Vec<u8> = Vec::with_capacity(1 << 16);
         let mut ib = itoa::Buffer::new();
         let mut fb = ryu::Buffer::new();
+        let mut scratch = String::new();
         if fmt == Fmt::Json {
             json::begin(&mut out);
         }
@@ -109,7 +116,8 @@ impl Conn for PgConn {
             json::push_row_begin(&mut out, n == 0 || fmt == Fmt::NdJson);
             for (i, ty) in types.iter().enumerate() {
                 out.extend_from_slice(&heads[i]);
-                push_value(&mut out, &row, i, ty, &mut ib, &mut fb)?;
+                let cell = cell_at(&row, i, ty, &mut scratch)?;
+                json::push_cell(&mut out, cell, &mut ib, &mut fb);
             }
             json::push_row_end(&mut out);
             n += 1;
@@ -119,6 +127,41 @@ impl Conn for PgConn {
             json::end(&mut out);
         }
         Ok(QueryOut { body: out, rows: n })
+    }
+
+    fn query_arrow(&mut self, sql: &str, bind: Bind) -> Result<QueryOut> {
+        let params: Vec<PgParam> = match bind {
+            Bind::None => Vec::new(),
+            Bind::Positional(vals) => vals.into_iter().map(PgParam).collect(),
+            Bind::Named(_) => {
+                return Err(CoreError(
+                    "postgres 只支持位置参数（$1, $2 …），请用 list/tuple 传参".into(),
+                ))
+            }
+        };
+        let stmt = self.client.prepare(sql).map_err(pg_err)?;
+        let columns = stmt.columns();
+        let names: Vec<String> = columns.iter().map(|c| c.name().to_string()).collect();
+        let types: Vec<Type> = columns.iter().map(|c| c.type_().clone()).collect();
+        let ncols = names.len();
+        let mut cols: Vec<Vec<arrow_out::Val>> = vec![Vec::new(); ncols];
+        let mut scratch = String::new();
+        let mut n = 0usize;
+
+        let mut rows = self
+            .client
+            .query_raw(&stmt, params.iter().map(|p| p as &(dyn ToSql + Sync)))
+            .map_err(pg_err)?;
+        while let Some(row) = rows.next().map_err(pg_err)? {
+            for (i, ty) in types.iter().enumerate() {
+                let cell = cell_at(&row, i, ty, &mut scratch)?;
+                cols[i].push(arrow_out::from_cell(cell));
+            }
+            n += 1;
+        }
+
+        let body = arrow_out::write_stream(&names, &cols)?;
+        Ok(QueryOut { body, rows: n })
     }
 
     fn ping(&mut self) -> Result<()> {
@@ -186,103 +229,96 @@ fn pg_err(e: postgres::Error) -> CoreError {
     CoreError(format!("postgres: {e}"))
 }
 
-/// 按列类型把一个值写进 JSON；成功时只写值，键头由调用方写。
-fn push_value(
-    out: &mut Vec<u8>,
-    row: &Row,
-    i: usize,
-    ty: &Type,
-    ib: &mut itoa::Buffer,
-    fb: &mut ryu::Buffer,
-) -> Result<()> {
-    macro_rules! cell {
-        ($v:expr) => {
-            json::push_cell(out, $v, ib, fb)
-        };
-    }
+/// 按列类型把一个值取成 `Cell`；JSON 和 Arrow 两条出口共用这一份映射。
+///
+/// `scratch` 用来放日期、十进制、json 这类需要先格式化成文本的值。
+fn cell_at<'a>(row: &'a Row, i: usize, ty: &Type, scratch: &'a mut String) -> Result<Cell<'a>> {
     macro_rules! get {
         ($t:ty) => {
             row.try_get::<usize, Option<$t>>(i).map_err(pg_err)?
         };
     }
+    macro_rules! text_of {
+        ($v:expr) => {{
+            scratch.clear();
+            scratch.push_str(&$v.to_string());
+            Cell::Text(scratch.as_str())
+        }};
+    }
+    macro_rules! num_of {
+        ($v:expr) => {{
+            scratch.clear();
+            scratch.push_str(&$v);
+            Cell::Num(scratch.as_str())
+        }};
+    }
 
-    match ty.name() {
+    Ok(match ty.name() {
         "bool" => match get!(bool) {
-            Some(v) => out.extend_from_slice(if v { b"true" } else { b"false" }),
-            None => out.extend_from_slice(b"null"),
+            Some(v) => Cell::Bool(v),
+            None => Cell::Null,
         },
-        "int2" => cell!(match get!(i16) {
+        "int2" => match get!(i16) {
             Some(v) => Cell::Int(v as i64),
             None => Cell::Null,
-        }),
-        "int4" | "oid" | "xid" => cell!(match get!(i32) {
+        },
+        "int4" | "oid" | "xid" => match get!(i32) {
             Some(v) => Cell::Int(v as i64),
             None => Cell::Null,
-        }),
-        "int8" => cell!(match get!(i64) {
+        },
+        "int8" => match get!(i64) {
             Some(v) => Cell::Int(v),
             None => Cell::Null,
-        }),
-        "float4" => cell!(match get!(f32) {
+        },
+        "float4" => match get!(f32) {
             Some(v) => Cell::Float(v as f64),
             None => Cell::Null,
-        }),
-        "float8" => cell!(match get!(f64) {
+        },
+        "float8" => match get!(f64) {
             Some(v) => Cell::Float(v),
             None => Cell::Null,
-        }),
-        "text" | "varchar" | "bpchar" | "name" | "citext" | "unknown" => {
-            match get!(&str) {
-                Some(v) => cell!(Cell::Text(v)),
-                None => cell!(Cell::Null),
-            }
-        }
+        },
+        "text" | "varchar" | "bpchar" | "name" | "citext" | "unknown" => match get!(&str) {
+            Some(v) => Cell::Text(v),
+            None => Cell::Null,
+        },
         "bytea" => match get!(&[u8]) {
-            Some(v) => cell!(Cell::Bytes(v)),
-            None => cell!(Cell::Null),
+            Some(v) => Cell::Bytes(v),
+            None => Cell::Null,
         },
         "uuid" => match get!(PgUuid) {
-            Some(v) => cell!(Cell::Text(&v.0)),
-            None => cell!(Cell::Null),
+            Some(v) => text_of!(v.0),
+            None => Cell::Null,
         },
         "numeric" => match get!(PgNumeric) {
-            Some(v) => cell!(Cell::Num(&v.0)),
-            None => cell!(Cell::Null),
+            Some(v) => num_of!(v.0),
+            None => Cell::Null,
         },
         "date" => match get!(chrono::NaiveDate) {
-            Some(v) => {
-                let s = v.format("%Y-%m-%d").to_string();
-                cell!(Cell::Text(&s))
-            }
-            None => cell!(Cell::Null),
+            Some(v) => text_of!(v.format("%Y-%m-%d")),
+            None => Cell::Null,
         },
         "time" => match get!(chrono::NaiveTime) {
-            Some(v) => {
-                let s = v.format("%H:%M:%S%.f").to_string();
-                cell!(Cell::Text(&s))
-            }
-            None => cell!(Cell::Null),
+            Some(v) => text_of!(v.format("%H:%M:%S%.f")),
+            None => Cell::Null,
         },
         "timestamp" => match get!(chrono::NaiveDateTime) {
-            Some(v) => {
-                let s = v.format("%Y-%m-%dT%H:%M:%S%.f").to_string();
-                cell!(Cell::Text(&s))
-            }
-            None => cell!(Cell::Null),
+            Some(v) => text_of!(v.format("%Y-%m-%dT%H:%M:%S%.f")),
+            None => Cell::Null,
         },
         "timestamptz" => match get!(chrono::DateTime<chrono::Utc>) {
-            Some(v) => {
-                let s = v.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
-                cell!(Cell::Text(&s))
-            }
-            None => cell!(Cell::Null),
+            Some(v) => text_of!(v.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)),
+            None => Cell::Null,
         },
         "json" | "jsonb" => match get!(serde_json::Value) {
             Some(v) => {
-                serde_json::to_writer(&mut *out, &v)
+                // json/jsonb 要原样嵌进结果（不是转成一个字符串），
+                // 所以走 Num 那条「已经合法就裸写」的路
+                let text = serde_json::to_string(&v)
                     .map_err(|e| CoreError(format!("json encode failed: {e}")))?;
+                num_of!(text)
             }
-            None => out.extend_from_slice(b"null"),
+            None => Cell::Null,
         },
         other => {
             let kind = match ty.kind() {
@@ -296,8 +332,7 @@ fn push_value(
                 ty.oid()
             )));
         }
-    }
-    Ok(())
+    })
 }
 
 /// 参数包装：按语句推断出的参数类型编码，避免 i64 绑 int4 时报类型不匹配。
@@ -319,9 +354,9 @@ impl ToSql for PgParam {
             (Val::Int(v), "float8") => (*v as f64).to_sql(ty, out),
             (Val::Float(v), "float4") => (*v as f32).to_sql(ty, out),
             (Val::Float(v), "float8") => v.to_sql(ty, out),
-            (Val::Float(_) | Val::Int(_), "numeric") => Err(
-                "numeric 参数请以字符串传入，并在 SQL 里 CAST（如 $1::text::numeric）".into(),
-            ),
+            (Val::Float(_) | Val::Int(_), "numeric") => {
+                Err("numeric 参数请以字符串传入，并在 SQL 里 CAST（如 $1::text::numeric）".into())
+            }
             (Val::Text(s), "text")
             | (Val::Text(s), "varchar")
             | (Val::Text(s), "bpchar")
@@ -329,18 +364,14 @@ impl ToSql for PgParam {
             | (Val::Text(s), "json")
             | (Val::Text(s), "jsonb") => s.as_str().to_sql(ty, out),
             (Val::Text(s), "date") => s.parse::<chrono::NaiveDate>()?.to_sql(ty, out),
-            (Val::Text(s), "timestamp") => {
-                s.parse::<chrono::NaiveDateTime>()?.to_sql(ty, out)
-            }
+            (Val::Text(s), "timestamp") => s.parse::<chrono::NaiveDateTime>()?.to_sql(ty, out),
             (Val::Text(s), "timestamptz") => {
                 s.parse::<chrono::DateTime<chrono::Utc>>()?.to_sql(ty, out)
             }
             (Val::Bytes(b), "bytea") => b.as_slice().to_sql(ty, out),
-            (val, ty_name) => Err(format!(
-                "postgres 参数类型不匹配：{:?} 不能绑到 {ty_name}",
-                val
-            )
-            .into()),
+            (val, ty_name) => {
+                Err(format!("postgres 参数类型不匹配：{:?} 不能绑到 {ty_name}", val).into())
+            }
         }
     }
 

@@ -105,14 +105,25 @@ pub trait Dialect: Send + Sync {
     fn open(&self, dsn: &str, readonly: bool) -> Result<Box<dyn Conn>>;
 
     /// 在只读/读写模式下执行查询，结果按 `fmt` 序列化。
-    fn query_json(&self, dsn: &str, sql: &str, bind: Bind, fmt: Fmt, readonly: bool)
-        -> Result<QueryOut>;
+    fn query_json(
+        &self,
+        dsn: &str,
+        sql: &str,
+        bind: Bind,
+        fmt: Fmt,
+        readonly: bool,
+    ) -> Result<QueryOut>;
 
     /// 拿一条新连接执行查询，输出 Arrow IPC。
     ///
     /// 默认实现报错：只有接了 Arrow 的方言才给。
-    fn query_arrow(&self, _dsn: &str, _sql: &str, _bind: Bind, _readonly: bool)
-        -> Result<QueryOut> {
+    fn query_arrow(
+        &self,
+        _dsn: &str,
+        _sql: &str,
+        _bind: Bind,
+        _readonly: bool,
+    ) -> Result<QueryOut> {
         Err(crate::error::CoreError(
             "这个方言的快通道还没有 Arrow 输出".to_string(),
         ))

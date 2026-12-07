@@ -64,11 +64,9 @@ fn query_count(
     let dial = dialect::for_dsn(&dsn).map_err(to_py)?;
     let dsn_owned = dsn.clone();
     let sql_owned = sql.to_string();
-    py.allow_threads(move || {
-        dial.query_json(&dsn_owned, &sql_owned, bind, Fmt::Json, readonly)
-    })
-    .map(|o| o.rows)
-    .map_err(to_py)
+    py.allow_threads(move || dial.query_json(&dsn_owned, &sql_owned, bind, Fmt::Json, readonly))
+        .map(|o| o.rows)
+        .map_err(to_py)
 }
 
 /// 执行查询并返回 Arrow IPC stream bytes。
@@ -113,6 +111,14 @@ fn execute(
     .map_err(to_py)
 }
 
+/// 这个 dsn 背后的方言能不能输出 Arrow（只查能力位，不连库）。
+#[pyfunction]
+fn supports_arrow(dsn: &str) -> PyResult<bool> {
+    let dsn = dialect::normalize_dsn(dsn);
+    let dial = dialect::for_dsn(&dsn).map_err(to_py)?;
+    Ok(dial.caps().arrow)
+}
+
 /// 已编译进来的方言列表；第二个布尔值是“本方言可用”。
 #[pyfunction]
 #[pyo3(name = "dialects")]
@@ -138,6 +144,7 @@ fn pbatis_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(query_count, m)?)?;
     m.add_function(wrap_pyfunction!(query_arrow, m)?)?;
     m.add_function(wrap_pyfunction!(execute, m)?)?;
+    m.add_function(wrap_pyfunction!(supports_arrow, m)?)?;
     m.add_function(wrap_pyfunction!(dialect_list, m)?)?;
     Ok(())
 }

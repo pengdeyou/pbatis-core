@@ -104,11 +104,7 @@ impl Target {
         } else {
             format!("http://{host}/?database={}", pct_encode(database))
         };
-        Ok(Target {
-            base,
-            auth,
-            params,
-        })
+        Ok(Target { base, auth, params })
     }
 
     fn url(&self, extra: &[(String, String)]) -> String {
@@ -169,8 +165,8 @@ impl ChConn {
 /// 会返回结果集的语句：只有这些才需要补 `FORMAT`。DDL / INSERT 各自有输入格式，补了反而报错。
 fn returns_rows(sql: &str) -> bool {
     let head: String = sql
-        .trim_start_matches(|c: char| c.is_whitespace() || c == '(' )
-        .split(|c: char| c.is_whitespace() || c == '(' )
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '(')
+        .split(|c: char| c.is_whitespace() || c == '(')
         .next()
         .unwrap_or("")
         .to_ascii_uppercase();
@@ -224,7 +220,10 @@ impl Conn for ChConn {
                 + usize::from(!body.is_empty() && !body.ends_with(b"\n"));
             return Ok(QueryOut { body, rows });
         }
-        let sql = format!("{} FORMAT JSONEachRow", sql.trim_end_matches(';').trim_end());
+        let sql = format!(
+            "{} FORMAT JSONEachRow",
+            sql.trim_end_matches(';').trim_end()
+        );
         let body = self.post(&sql, &extra)?;
 
         match fmt {

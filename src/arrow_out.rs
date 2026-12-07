@@ -7,12 +7,13 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BinaryBuilder, Float64Array, Int64Array, StringBuilder,
+    ArrayRef, BinaryBuilder, BooleanBuilder, Float64Array, Int64Array, StringBuilder,
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
 
+use crate::cell::Cell;
 use crate::error::{CoreError, Result};
 
 /// 列里的一格。JSON 那边是借用 `&str` 的 `Cell`，这里要攒到整列，
@@ -22,14 +23,32 @@ pub enum Val {
     Null,
     Int(i64),
     Float(f64),
+    Bool(bool),
     Text(String),
     Bytes(Vec<u8>),
+}
+
+/// 借用的 `Cell` 转成拥有所有权的 `Val`（攒列时用）。
+///
+/// 十进制（`Cell::Num`）落成字符串：Arrow 没有对应的十进制类型，转 f64 会
+/// 悄悄丢精度，宁可让前端拿到文本。
+pub fn from_cell(cell: Cell<'_>) -> Val {
+    match cell {
+        Cell::Null => Val::Null,
+        Cell::Int(v) => Val::Int(v),
+        Cell::Float(v) => Val::Float(v),
+        Cell::Bool(v) => Val::Bool(v),
+        Cell::Text(s) => Val::Text(s.to_string()),
+        Cell::Num(s) => Val::Text(s.to_string()),
+        Cell::Bytes(b) => Val::Bytes(b.to_vec()),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Int,
     Float,
+    Bool,
     Text,
     Bytes,
     Empty,
@@ -38,6 +57,7 @@ enum Kind {
 fn kind_of(col: &[Val]) -> Kind {
     let mut int_v = false;
     let mut float_v = false;
+    let mut bool_v = false;
     let mut text_v = false;
     let mut bytes_v = false;
     for v in col {
@@ -45,13 +65,14 @@ fn kind_of(col: &[Val]) -> Kind {
             Val::Null => {}
             Val::Int(_) => int_v = true,
             Val::Float(_) => float_v = true,
+            Val::Bool(_) => bool_v = true,
             Val::Text(_) => text_v = true,
             Val::Bytes(_) => bytes_v = true,
         }
     }
     // 混合类型统一退到字符串：宁可让前端拿到文本，也不要丢数据。
     if bytes_v {
-        return if int_v || float_v || text_v {
+        return if int_v || float_v || bool_v || text_v {
             Kind::Text
         } else {
             Kind::Bytes
@@ -59,6 +80,13 @@ fn kind_of(col: &[Val]) -> Kind {
     }
     if text_v {
         return Kind::Text;
+    }
+    if bool_v {
+        return if int_v || float_v {
+            Kind::Text
+        } else {
+            Kind::Bool
+        };
     }
     if float_v {
         return Kind::Float;
@@ -74,6 +102,7 @@ fn as_text(v: &Val) -> Option<String> {
         Val::Null => None,
         Val::Int(n) => Some(n.to_string()),
         Val::Float(f) => Some(f.to_string()),
+        Val::Bool(b) => Some(b.to_string()),
         Val::Text(s) => Some(s.clone()),
         Val::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
     }
@@ -112,6 +141,16 @@ fn build_array(kind: Kind, col: &[Val]) -> ArrayRef {
             }
             Arc::new(b.finish())
         }
+        Kind::Bool => {
+            let mut b = BooleanBuilder::with_capacity(col.len());
+            for v in col {
+                match v {
+                    Val::Bool(x) => b.append_value(*x),
+                    _ => b.append_null(),
+                }
+            }
+            Arc::new(b.finish())
+        }
         Kind::Bytes => {
             let mut b = BinaryBuilder::with_capacity(col.len(), col.len() * 8);
             for v in col {
@@ -139,6 +178,7 @@ fn data_type(kind: Kind) -> DataType {
     match kind {
         Kind::Int => DataType::Int64,
         Kind::Float => DataType::Float64,
+        Kind::Bool => DataType::Boolean,
         Kind::Bytes => DataType::Binary,
         Kind::Text | Kind::Empty => DataType::Utf8,
     }
@@ -194,6 +234,27 @@ mod tests {
     fn bytes_and_text_fall_back_to_text() {
         let col = vec![Val::Bytes(vec![1, 2]), Val::Text("a".into())];
         assert_eq!(kind_of(&col), Kind::Text);
+    }
+
+    #[test]
+    fn cell_conversion_keeps_types() {
+        assert!(matches!(from_cell(Cell::Int(3)), Val::Int(3)));
+        assert!(matches!(from_cell(Cell::Float(1.5)), Val::Float(f) if f == 1.5));
+        assert!(matches!(from_cell(Cell::Bool(true)), Val::Bool(true)));
+        assert!(matches!(from_cell(Cell::Null), Val::Null));
+        // 十进制落成文本，不转 f64 丢精度
+        match from_cell(Cell::Num("1.2300")) {
+            Val::Text(s) => assert_eq!(s, "1.2300"),
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bool_column_writes_boolean() {
+        let names = vec!["ok".to_string()];
+        let cols = vec![vec![Val::Bool(true), Val::Null, Val::Bool(false)]];
+        let out = write_stream(&names, &cols).unwrap();
+        assert!(!out.is_empty());
     }
 
     #[test]

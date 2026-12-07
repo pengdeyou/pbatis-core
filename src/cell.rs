@@ -12,5 +12,6 @@ pub enum Cell<'a> {
     Bytes(&'a [u8]),
     /// 已经是合法 JSON 数字文本（numeric / decimal），原样写、不加引号
     Num(&'a str),
+    /// 真正的布尔列（PostgreSQL 的 bool）：JSON 里写 true/false，Arrow 里给 Boolean
+    Bool(bool),
 }
-
