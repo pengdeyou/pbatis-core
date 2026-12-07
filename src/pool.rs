@@ -186,6 +186,17 @@ impl Inner {
             .query_json(sql, bind, fmt)
     }
 
+    /// 走池执行查询，输出 Arrow IPC。
+    pub fn query_arrow(self: &Arc<Self>, sql: &str, bind: Bind) -> Result<QueryOut> {
+        let mut lease = self.acquire()?;
+        lease
+            .slot
+            .as_mut()
+            .expect("lease always holds a slot")
+            .conn
+            .query_arrow(sql, bind)
+    }
+
     /// 单条写语句，影响行数。
     pub fn execute(self: &Arc<Self>, sql: &str, bind: Bind) -> Result<usize> {
         if self.readonly {
@@ -377,6 +388,21 @@ impl Pool {
         let fmt = Fmt::parse(fmt).map_err(crate::to_py)?;
         let out = py
             .allow_threads(|| self.inner.query(sql, bind, fmt))
+            .map_err(crate::to_py)?;
+        Ok(PyBytes::new(py, &out.body).unbind())
+    }
+
+    /// 走池执行查询，返回 Arrow IPC stream bytes。
+    #[pyo3(signature = (sql, params=None))]
+    fn query_arrow(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyBytes>> {
+        let bind = crate::bind::from_py(params).map_err(crate::to_py)?;
+        let out = py
+            .allow_threads(|| self.inner.query_arrow(sql, bind))
             .map_err(crate::to_py)?;
         Ok(PyBytes::new(py, &out.body).unbind())
     }

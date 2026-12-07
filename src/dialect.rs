@@ -51,6 +51,15 @@ pub trait Conn: Send {
     /// 在这条连接上执行查询并按 `fmt` 序列化。
     fn query_json(&mut self, sql: &str, bind: Bind, fmt: Fmt) -> Result<QueryOut>;
 
+    /// 在这条连接上执行查询并输出 Arrow IPC。
+    ///
+    /// 默认实现报错：不是每个方言都接好了 Arrow。
+    fn query_arrow(&mut self, _sql: &str, _bind: Bind) -> Result<QueryOut> {
+        Err(crate::error::CoreError(
+            "这个方言的快通道还没有 Arrow 输出".to_string(),
+        ))
+    }
+
     /// 执行一条写语句，返回影响行数。DDL 返回 0。
     ///
     /// 默认实现报错：不是每个方言都能写（ClickHouse 的 HTTP 接口没有会话状态）。
@@ -98,6 +107,16 @@ pub trait Dialect: Send + Sync {
     /// 在只读/读写模式下执行查询，结果按 `fmt` 序列化。
     fn query_json(&self, dsn: &str, sql: &str, bind: Bind, fmt: Fmt, readonly: bool)
         -> Result<QueryOut>;
+
+    /// 拿一条新连接执行查询，输出 Arrow IPC。
+    ///
+    /// 默认实现报错：只有接了 Arrow 的方言才给。
+    fn query_arrow(&self, _dsn: &str, _sql: &str, _bind: Bind, _readonly: bool)
+        -> Result<QueryOut> {
+        Err(crate::error::CoreError(
+            "这个方言的快通道还没有 Arrow 输出".to_string(),
+        ))
+    }
 }
 
 /// 把 pbatis / SQLAlchemy 风格的 URL 收成 core 认的形式：

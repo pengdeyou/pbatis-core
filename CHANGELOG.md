@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.9.0] - 2026-12-07
+
+### Added
+- **Arrow 输出**：`pbatis_core.query_arrow(dsn, sql, params)` 与 `Pool.query_arrow(sql, params)`
+  返回 Arrow IPC stream（含 schema）。目前接好的是 SQLite（`Caps.arrow = true`），
+  PostgreSQL / MySQL / ClickHouse 会抛「还没有 Arrow 输出」，不会静默退化。
+- 类型按列推断：全整数 → `int64`；混入浮点 → `double`；文本/混合 → `string`；
+  二进制 → `binary`；NULL 全程保留为 null。
+
+### Notes
+- 实测（sqlite，5 列，1 万行）：JSON 16.8ms / 874KB，Arrow 22.3ms / 613KB。
+  服务端多花 ~33% 时间（要先把整列攒齐），换来体积 -30%，客户端解码由 JSON
+  解析变成按列取值。只为「大结果集 + 前端表格」这类场景做准备，不是默认路径。
+
 ## [0.8.0] - 2026-12-07
 
 ### Added

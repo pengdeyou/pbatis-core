@@ -7,6 +7,7 @@
 //! * 每个数据库一个方言（`dialects/`），上层只认 dsn；
 //! * 语义以 Python 路径为 reference。
 
+mod arrow_out;
 mod bind;
 mod cell;
 mod dialect;
@@ -70,6 +71,27 @@ fn query_count(
     .map_err(to_py)
 }
 
+/// 执行查询并返回 Arrow IPC stream bytes。
+#[pyfunction]
+#[pyo3(signature = (dsn, sql, params=None, *, readonly=true))]
+fn query_arrow(
+    py: Python<'_>,
+    dsn: &str,
+    sql: &str,
+    params: Option<&Bound<'_, PyAny>>,
+    readonly: bool,
+) -> PyResult<Py<PyBytes>> {
+    let bind = bind::from_py(params).map_err(to_py)?;
+    let dsn = dialect::normalize_dsn(dsn);
+    let dial = dialect::for_dsn(&dsn).map_err(to_py)?;
+    let dsn_owned = dsn.clone();
+    let sql_owned = sql.to_string();
+    let out = py
+        .allow_threads(move || dial.query_arrow(&dsn_owned, &sql_owned, bind, readonly))
+        .map_err(to_py)?;
+    Ok(PyBytes::new(py, &out.body).unbind())
+}
+
 /// 单次写（不经过池）：执行一条写语句，返回影响行数。
 #[pyfunction]
 #[pyo3(signature = (dsn, sql, params=None))]
@@ -114,6 +136,7 @@ fn pbatis_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<pool::Transaction>()?;
     m.add_function(wrap_pyfunction!(query_json, m)?)?;
     m.add_function(wrap_pyfunction!(query_count, m)?)?;
+    m.add_function(wrap_pyfunction!(query_arrow, m)?)?;
     m.add_function(wrap_pyfunction!(execute, m)?)?;
     m.add_function(wrap_pyfunction!(dialect_list, m)?)?;
     Ok(())

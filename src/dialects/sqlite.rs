@@ -5,6 +5,7 @@ use std::path::Path;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Params, Row, Statement};
 
+use crate::arrow_out::{self, Val};
 use crate::bind::Bind;
 use crate::cell::Cell;
 use crate::dialect::{sqlite_path, Caps, Conn, Dialect, Fmt, QueryOut};
@@ -23,7 +24,7 @@ impl Dialect for Sqlite {
     fn caps(&self) -> Caps {
         Caps {
             server_json: false,
-            arrow: false,
+            arrow: true,
             named_params: true,
             embedded: true,
         }
@@ -56,6 +57,17 @@ impl Dialect for Sqlite {
         let mut conn = self.open(dsn, readonly)?;
         conn.query_json(sql, bind, fmt)
     }
+
+    fn query_arrow(
+        &self,
+        dsn: &str,
+        sql: &str,
+        bind: Bind,
+        readonly: bool,
+    ) -> Result<QueryOut> {
+        let mut conn = self.open(dsn, readonly)?;
+        conn.query_arrow(sql, bind)
+    }
 }
 
 /// 一条 SQLite 连接：池化后重复使用，语句仍按次 prepare。
@@ -73,6 +85,57 @@ impl Conn for SqliteConn {
             bind,
         };
         ch.render(fmt)
+    }
+
+    fn query_arrow(&mut self, sql: &str, bind: Bind) -> Result<QueryOut> {
+        let stmt = self.conn.prepare(sql)?;
+        let columns: Vec<String> =
+            stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let ncols = columns.len();
+        let mut cols: Vec<Vec<Val>> = vec![Vec::new(); ncols];
+        let rows = {
+            let mut stmt = stmt;
+            let mut sink = |row: &Row<'_>, _idx: usize| -> Result<()> {
+                for i in 0..ncols {
+                    let v = match row.get_ref(i)? {
+                        ValueRef::Null => Val::Null,
+                        ValueRef::Integer(v) => Val::Int(v),
+                        ValueRef::Real(v) => Val::Float(v),
+                        ValueRef::Text(t) => Val::Text(
+                            std::str::from_utf8(t)
+                                .map_err(|e| {
+                                    CoreError(format!(
+                                        "column {i} is not utf-8: {e}"
+                                    ))
+                                })?
+                                .to_string(),
+                        ),
+                        ValueRef::Blob(b) => Val::Bytes(b.to_vec()),
+                    };
+                    cols[i].push(v);
+                }
+                Ok(())
+            };
+            match bind {
+                Bind::None => run(&mut stmt, [], &mut sink)?,
+                Bind::Positional(vals) => run(
+                    &mut stmt,
+                    rusqlite::params_from_iter(vals.iter()),
+                    &mut sink,
+                )?,
+                Bind::Named(vals) => {
+                    let keys = named_keys(&vals);
+                    let refs: Vec<(&str, &dyn rusqlite::ToSql)> = keys
+                        .iter()
+                        .zip(vals.iter())
+                        .map(|(k, (_, v))| (k.as_str(), v as &dyn rusqlite::ToSql))
+                        .collect();
+                    run(&mut stmt, refs.as_slice(), &mut sink)?
+                }
+            }
+        };
+        let body = arrow_out::write_stream(&columns, &cols)?;
+        Ok(QueryOut { body, rows })
     }
 
     fn ping(&mut self) -> Result<()> {

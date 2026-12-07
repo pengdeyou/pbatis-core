@@ -1,8 +1,8 @@
 [package]
 name = "pbatis-core"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
-description = "Native fast channel for pbatis: query results straight to JSON bytes"
+description = "Native fast channel for pbatis: query results straight to JSON or Arrow bytes"
 license = "MIT"
 
 [lib]
@@ -22,6 +22,7 @@ bytes = "1"
 fallible-iterator = "0.2"
 ureq = { version = "2", features = ["tls"] }
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "chrono", "rustls-tls-ring"] }
+arrow = { version = "55", default-features = false, features = ["ipc"] }
 
 [profile.release]
 lto = "thin"
