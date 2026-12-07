@@ -175,3 +175,28 @@ def test_clickhouse_has_no_transactions():
     with pytest.raises(RuntimeError, match="clickhouse"):
         pool.execute("select 1")
     pool.close()
+
+def test_datetime_param_compares_like_stored_text(db):
+    """日期参数按 SQL 写法绑定，`>=` 边界那一行不能漏。
+
+    SQLite 里 SQLAlchemy 存的是 ``2026-04-01 09:00:00.000000``；参数若是
+    ``2026-04-01T09:00:00``（isoformat），字符串比较时空格小于 ``T``，边界行会被
+    排掉——不报错，只是静默少数据。
+    """
+    import datetime
+
+    con = sqlite3.connect(db)
+    con.execute("create table ev (id integer primary key, at timestamp)")
+    con.executemany(
+        "insert into ev values (?, ?)",
+        [(1, "2026-04-01 09:00:00.000000"), (2, "2026-04-01 10:00:00.000000")],
+    )
+    con.commit()
+    con.close()
+
+    pool = core.Pool(dsn(db), readonly=False)
+    got = pool.query_json(
+        "select id from ev where at >= :at order by id",
+        {"at": datetime.datetime(2026, 4, 1, 9, 0)},
+    )
+    assert json.loads(got) == [{"id": 1}, {"id": 2}]

@@ -117,9 +117,20 @@ fn textual_param(v: &pyo3::Bound<'_, pyo3::PyAny>) -> Result<Option<String>> {
     }
     let module = ty.module().map(|m| m.to_string()).unwrap_or_default();
     let text = match (module.as_str(), name.as_str()) {
-        // isoformat(): 2026-01-03T00:00:00 / 10:00:00
-        ("datetime", "datetime" | "date" | "time") => v
-            .call_method0("isoformat")
+        // 用 SQL 的写法而不是 isoformat()：``2026-01-03 10:30:00.000000``。
+        // SQLite 里 SQLAlchemy 就是这么存的，用 ``T`` 分隔会让字符串比较得出的
+        // ``>=`` / ``<`` 结论与真值不符（空格 0x20 < 'T' 0x54）；PG / MySQL 两种
+        // 分隔符都认。
+        ("datetime", "datetime") => v
+            .call_method1("strftime", ("%Y-%m-%d %H:%M:%S.%f",))
+            .and_then(|x| x.extract::<String>())
+            .ok(),
+        ("datetime", "date") => v
+            .call_method1("strftime", ("%Y-%m-%d",))
+            .and_then(|x| x.extract::<String>())
+            .ok(),
+        ("datetime", "time") => v
+            .call_method1("strftime", ("%H:%M:%S.%f",))
             .and_then(|x| x.extract::<String>())
             .ok(),
         ("decimal", "Decimal") | ("uuid", "UUID") => {

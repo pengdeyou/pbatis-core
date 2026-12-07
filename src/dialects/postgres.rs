@@ -375,10 +375,8 @@ impl ToSql for PgParam {
             | (Val::Text(s), "json")
             | (Val::Text(s), "jsonb") => s.as_str().to_sql(ty, out),
             (Val::Text(s), "date") => s.parse::<chrono::NaiveDate>()?.to_sql(ty, out),
-            (Val::Text(s), "timestamp") => s.parse::<chrono::NaiveDateTime>()?.to_sql(ty, out),
-            (Val::Text(s), "timestamptz") => {
-                s.parse::<chrono::DateTime<chrono::Utc>>()?.to_sql(ty, out)
-            }
+            (Val::Text(s), "timestamp") => parse_ts(s)?.to_sql(ty, out),
+            (Val::Text(s), "timestamptz") => parse_tstz(s)?.to_sql(ty, out),
             (Val::Bytes(b), "bytea") => b.as_slice().to_sql(ty, out),
             (val, ty_name) => {
                 Err(format!("postgres 参数类型不匹配：{:?} 不能绑到 {ty_name}", val).into())
@@ -392,6 +390,31 @@ impl ToSql for PgParam {
 
     to_sql_checked!();
 }
+/// 时间文本 → `NaiveDateTime`，`T` 与空格两种分隔符都收，微秒可有可无。
+///
+/// chrono 的 `FromStr` 只认 `%Y-%m-%dT%H:%M:%S%.f`，而参数层现在统一发 SQL 写法
+/// （`2026-01-03 10:30:00.000000`，与 SQLite 的存储格式一致），所以自己试两种。
+fn parse_ts(s: &str) -> Result<chrono::NaiveDateTime> {
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(v) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Ok(v);
+        }
+    }
+    // 只有日期也行，PG 的 timestamp 接受当天的零点
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(d.and_hms_opt(0, 0, 0).expect("00:00:00 是合法时间"));
+    }
+    Err(CoreError(format!("postgres: 看不懂这个时间参数：{s}")))
+}
+
+/// 带时区的时间文本 → UTC；认 RFC3339，也认不带时区的 SQL 写法（按 UTC 算）。
+fn parse_tstz(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    if let Ok(v) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(v.with_timezone(&chrono::Utc));
+    }
+    Ok(parse_ts(s)?.and_utc())
+}
+
 // ---------------------------------------------------------------------------
 // 两个不用额外 crate 的类型：postgres-types 没有 bigdecimal 特性，uuid 特性只认 0.8，
 // 这里按二进制格式自己解码，省掉两个依赖。
