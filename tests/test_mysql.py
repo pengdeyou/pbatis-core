@@ -100,6 +100,20 @@ def test_positional_params(seeded):
     assert rows == [{"s": "中文😀"}]
 
 
+def test_datetime_and_decimal_params(seeded):
+    import datetime
+    from decimal import Decimal
+
+    rows = json.loads(
+        core.query_json(
+            seeded,
+            "select cast(? as datetime) as ts, cast(? as decimal(10,2)) as n",
+            [datetime.datetime(2026, 1, 3, 10, 30), Decimal("12.34")],
+        )
+    )
+    assert rows == [{"ts": "2026-01-03 10:30:00", "n": 12.34}]
+
+
 def test_named_params_rejected(seeded):
     with pytest.raises(RuntimeError) as ei:
         core.query_json(seeded, "select 1 where 1 = :x", {"x": 1})

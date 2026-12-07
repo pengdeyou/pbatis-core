@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.9.3] - 2026-12-07
+
+### Added
+- **参数支持日期与定点数**：`datetime` / `date` / `time` 按 `isoformat()` 转文本，
+  `Decimal` / `UUID` 按 `str()` 转文本，方言再按语句推断出的类型解析。以前这几种值
+  会直接报 `unsupported param type`，逼着调用方自己 `str()`。
+- **PostgreSQL 的 `numeric` 参数可以直绑**：驱动层（`postgres-types` 0.2）不带 decimal
+  支持，这里按 numeric 的二进制格式（ndigits/weight/sign/dscale + base-10000 位）自己
+  编码，`int` / `float` / `Decimal` / 字符串都能绑，不必再在 SQL 里写 `$1::text::numeric`。
+
+### Notes
+- `Decimal` 在 `bind` 层就转成文本，所以不会再被 `__float__` 悄悄当浮点收走丢精度。
+
 ## [0.9.2] - 2026-12-07
 
 ### Added

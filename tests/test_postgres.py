@@ -99,6 +99,33 @@ def test_positional_params(seeded):
     assert rows == [{"s": "中文😀"}]
 
 
+def test_datetime_and_decimal_params(seeded):
+    """日期转文本由方言解析；定点数按 numeric 的二进制格式直接绑。"""
+    import datetime
+    from decimal import Decimal
+
+    rows = json.loads(
+        core.query_json(
+            seeded,
+            "select $1::timestamp as ts, $2::numeric as n",
+            [datetime.datetime(2026, 1, 3, 10, 30), Decimal("12.34")],
+        )
+    )
+    assert rows == [{"ts": "2026-01-03T10:30:00", "n": 12.34}]
+
+
+def test_numeric_params_accept_numbers(seeded):
+    """int / float / str 绑到 numeric 也能走，不必在 SQL 里转一手 text。"""
+    rows = json.loads(
+        core.query_json(
+            seeded,
+            "select $1::numeric as a, $2::numeric as b, $3::numeric as c",
+            [10000, 0.5, "1.50"],
+        )
+    )
+    assert rows == [{"a": 10000, "b": 0.5, "c": 1.5}]
+
+
 def test_named_params_rejected(seeded):
     with pytest.raises(RuntimeError) as ei:
         core.query_json(seeded, "select 1 where 1 = :x", {"x": 1})

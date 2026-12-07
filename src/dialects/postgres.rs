@@ -354,8 +354,19 @@ impl ToSql for PgParam {
             (Val::Int(v), "float8") => (*v as f64).to_sql(ty, out),
             (Val::Float(v), "float4") => (*v as f32).to_sql(ty, out),
             (Val::Float(v), "float8") => v.to_sql(ty, out),
-            (Val::Float(_) | Val::Int(_), "numeric") => {
-                Err("numeric 参数请以字符串传入，并在 SQL 里 CAST（如 $1::text::numeric）".into())
+            // 定点数：驱动层不带 decimal 支持，这里按 numeric 的二进制格式自己编码，
+            // 调用方不必为了一个金额参数去改 SQL。
+            (Val::Int(v), "numeric") => {
+                out.extend_from_slice(&encode_numeric(&v.to_string())?);
+                Ok(IsNull::No)
+            }
+            (Val::Float(v), "numeric") => {
+                out.extend_from_slice(&encode_numeric(&v.to_string())?);
+                Ok(IsNull::No)
+            }
+            (Val::Text(s), "numeric") => {
+                out.extend_from_slice(&encode_numeric(s)?);
+                Ok(IsNull::No)
             }
             (Val::Text(s), "text")
             | (Val::Text(s), "varchar")
@@ -385,6 +396,96 @@ impl ToSql for PgParam {
 // 两个不用额外 crate 的类型：postgres-types 没有 bigdecimal 特性，uuid 特性只认 0.8，
 // 这里按二进制格式自己解码，省掉两个依赖。
 // ---------------------------------------------------------------------------
+
+/// 十进制文本 → `numeric` 的二进制（`PgNumeric` 的逆向）。
+///
+/// 定点数在驱动层没有现成支持（`postgres-types` 不带 decimal），与其让调用方在每条
+/// SQL 里写 `$1::text::numeric`，不如在这儿把编码补上。任何十进制写法都收：整数、
+/// 小数、带符号、带指数（`1e-7` 这种 Rust 给浮点数用的写法）。
+pub fn encode_numeric(
+    text: &str,
+) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error + Sync + Send>> {
+    let s = text.trim();
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    if body.eq_ignore_ascii_case("nan") {
+        // NaN：ndigits=0, weight=0, sign=0xC000, dscale=0
+        return Ok(vec![0, 0, 0, 0, 0xC0, 0, 0, 0]);
+    }
+
+    // 拆指数；PG 的 numeric 不带指数，得先摊平成定点写法
+    let (mantissa, exp) = match body.find(['e', 'E']) {
+        Some(i) => (body[..i].to_string(), body[i + 1..].parse::<i32>()?),
+        None => (body.to_string(), 0),
+    };
+    let (int_part, frac_part) = match mantissa.find('.') {
+        Some(i) => (&mantissa[..i], &mantissa[i + 1..]),
+        None => (mantissa.as_str(), ""),
+    };
+    let digits: String = format!("{int_part}{frac_part}");
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("不是合法的定点数: {text:?}").into());
+    }
+    // 小数点在 digits 里的位置（可能 <=0 或 >=len）
+    let point = int_part.len() as i32 + exp;
+    let len = digits.len() as i32;
+    let (whole, frac) = if point <= 0 {
+        ("".to_string(), format!("{}{}", "0".repeat((-point) as usize), digits))
+    } else if point >= len {
+        (
+            format!("{}{}", digits, "0".repeat((point - len) as usize)),
+            String::new(),
+        )
+    } else {
+        (
+            digits[..point as usize].to_string(),
+            digits[point as usize..].to_string(),
+        )
+    };
+
+    let dscale = frac.len().min(16383);
+    let mut groups: Vec<i16> = Vec::new();
+    let mut weight: i32 = -1;
+    if !whole.is_empty() {
+        let pad = (4 - whole.len() % 4) % 4;
+        let padded = format!("{}{}", "0".repeat(pad), whole);
+        weight = (padded.len() / 4) as i32 - 1;
+        for chunk in padded.as_bytes().chunks(4) {
+            groups.push(std::str::from_utf8(chunk)?.parse::<i16>()?);
+        }
+    }
+    if !frac.is_empty() {
+        let pad = (4 - frac.len() % 4) % 4;
+        let padded = format!("{}{}", frac, "0".repeat(pad));
+        for chunk in padded.as_bytes().chunks(4) {
+            groups.push(std::str::from_utf8(chunk)?.parse::<i16>()?);
+        }
+    }
+    // 去掉首尾的零组：PG 里 0000 既不该占 ndigits，也不该撑 weight
+    while groups.first() == Some(&0) {
+        groups.remove(0);
+        weight -= 1;
+    }
+    while groups.last() == Some(&0) {
+        groups.pop();
+    }
+    if groups.is_empty() {
+        weight = 0;
+    }
+    let sign: u16 = if groups.is_empty() || !neg { 0 } else { 0x4000 };
+
+    let mut out = Vec::with_capacity(8 + groups.len() * 2);
+    out.extend_from_slice(&(groups.len() as i16).to_be_bytes());
+    out.extend_from_slice(&(weight as i16).to_be_bytes());
+    out.extend_from_slice(&sign.to_be_bytes());
+    out.extend_from_slice(&(dscale as i16).to_be_bytes());
+    for g in groups {
+        out.extend_from_slice(&g.to_be_bytes());
+    }
+    Ok(out)
+}
 
 /// `numeric` 的二进制格式：ndigits/weight/sign/dscale + 若干 base-10000 的 int16 位。
 pub struct PgNumeric(pub String);
@@ -479,5 +580,40 @@ impl<'a> FromSql<'a> for PgUuid {
 
     fn accepts(ty: &Type) -> bool {
         *ty == Type::UUID
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_roundtrip() {
+        // 用解码器当参照物：编码 → 解码，文本必须回到等价写法
+        let cases = [
+            ("0", "0"),
+            ("1", "1"),
+            ("-1", "-1"),
+            ("1234.5678", "1234.5678"),
+            ("-1234.5678", "-1234.5678"),
+            ("0.5", "0.5"),
+            ("-0.5", "-0.5"),
+            ("10000", "10000"),
+            ("0.0001", "0.0001"),
+            ("1e-7", "0.0000001"),
+            ("1.5e3", "1500"),
+            ("12345678901234567890.1234", "12345678901234567890.1234"),
+        ];
+        for (text, want) in cases {
+            let bytes = encode_numeric(text).unwrap();
+            let back = PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap();
+            assert_eq!(back.0, want, "encode({text}) → {}", back.0);
+        }
+    }
+
+    #[test]
+    fn numeric_nan() {
+        let bytes = encode_numeric("NaN").unwrap();
+        assert_eq!(PgNumeric::from_sql(&Type::NUMERIC, &bytes).unwrap().0, "NaN");
     }
 }

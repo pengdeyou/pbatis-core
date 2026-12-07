@@ -75,6 +75,13 @@ pub fn value_from_py(v: &pyo3::Bound<'_, pyo3::PyAny>) -> Result<Val> {
     if let Ok(b) = v.downcast::<pyo3::types::PyBool>() {
         return Ok(Val::Int(if b.is_true() { 1 } else { 0 }));
     }
+    // 日期与定点数没有内建的 extract，但都能给出稳定的文本形式；必须早于下面的
+    // 数值提取——Decimal 实现了 __float__，否则会先被当成浮点收走、丢掉精度。
+    // 文本交给方言按语句推断出的类型再解析（PostgreSQL 的 timestamp/date/numeric
+    // 分支就是拿文本解析的）。
+    if let Some(text) = textual_param(v)? {
+        return Ok(Val::Text(text));
+    }
     if let Ok(i) = v.extract::<i64>() {
         return Ok(Val::Int(i));
     }
@@ -94,6 +101,33 @@ pub fn value_from_py(v: &pyo3::Bound<'_, pyo3::PyAny>) -> Result<Val> {
             .map(|n| n.to_string())
             .unwrap_or_default()
     )))
+}
+
+/// ``datetime`` / ``date`` / ``time`` / ``Decimal`` / ``UUID`` → 文本形式。
+///
+/// 先看类型名，只有在撞上这几个名字时才去读 ``__module__``，免得每个参数都多一次
+/// 属性访问。
+fn textual_param(v: &pyo3::Bound<'_, pyo3::PyAny>) -> Result<Option<String>> {
+    use pyo3::prelude::*;
+
+    let ty = v.get_type();
+    let name = ty.name().map(|n| n.to_string()).unwrap_or_default();
+    if !matches!(name.as_str(), "datetime" | "date" | "time" | "Decimal" | "UUID") {
+        return Ok(None);
+    }
+    let module = ty.module().map(|m| m.to_string()).unwrap_or_default();
+    let text = match (module.as_str(), name.as_str()) {
+        // isoformat(): 2026-01-03T00:00:00 / 10:00:00
+        ("datetime", "datetime" | "date" | "time") => v
+            .call_method0("isoformat")
+            .and_then(|x| x.extract::<String>())
+            .ok(),
+        ("decimal", "Decimal") | ("uuid", "UUID") => {
+            v.str().and_then(|x| x.extract::<String>()).ok()
+        }
+        _ => None,
+    };
+    Ok(text)
 }
 
 impl rusqlite::ToSql for Val {
